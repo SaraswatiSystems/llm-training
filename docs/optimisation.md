@@ -38,6 +38,7 @@ process, with 15 warm-up steps and 40 timed steps, and reports the median.
 ## Benchmark Results (RTX 3090, full training step incl. optimizer)
 
 ### GPT-2 Small (91.6M)
+
 | Batch | ms/step | tok/s | VRAM Free | Notes |
 |-------|---------|-------|-----------|-------|
 | B=4   | 27.2    | 37,596  | 21.3 GB | Baseline |
@@ -50,6 +51,7 @@ process, with 15 warm-up steps and 40 timed steps, and reports the median.
 | B=80  | 330.9   | **61,885**  | 3.2 GB | Peak throughput (max w/o recompute) |
 
 With `--recompute` (trades ~15-20% speed for ~30-40% VRAM):
+
 | Batch | ms/step | tok/s | VRAM Free | Notes |
 |-------|---------|-------|-----------|-------|
 | B=80  | 397.4   | 51,537  | 9.0 GB | +5.8 GB vs normal |
@@ -57,6 +59,7 @@ With `--recompute` (trades ~15-20% speed for ~30-40% VRAM):
 | B=112 | 578.4   | 49,573  | 3.6 GB | Max batch with recompute |
 
 ### GPT-2 Medium (311M)
+
 | Batch | ms/step | tok/s | VRAM Free | Notes |
 |-------|---------|-------|-----------|-------|
 | B=4   | 78.0    | 13,123  | 16.5 GB | |
@@ -64,6 +67,7 @@ With `--recompute` (trades ~15-20% speed for ~30-40% VRAM):
 | B=16  | 229.7   | **17,833**  | 9.6 GB  | Peak (max w/o recompute) |
 
 With `--recompute`:
+
 | Batch | ms/step | tok/s | VRAM Free | Notes |
 |-------|---------|-------|-----------|-------|
 | B=20  | 319.1   | 16,043  | 11.3 GB | OOM without recompute |
@@ -71,6 +75,7 @@ With `--recompute`:
 | B=28  | 466.4   | 15,368  | 8.3 GB | |
 
 ### GPT-2 Large (719M) — with FP16 cache (fullcache + FP16 QKV backward)
+
 | Batch | ms/step | tok/s | VRAM | Notes |
 |-------|---------|-------|------|-------|
 | B=8   | 284.4   | 7,200  | 18.4 GB | -5% vs baseline, -2.4 GB VRAM |
@@ -79,6 +84,7 @@ With `--recompute`:
 | B=14  | 470.6   | **7,616**  | 24.0 GB | Peak — exceeds B=8 baseline (7,576) |
 
 With `--recompute --fp16_cache`:
+
 | Batch | ms/step | tok/s | VRAM Free | Notes |
 |-------|---------|-------|-----------|-------|
 | B=8   | 306.1   | 6,691  | 6.3 GB | 10% slower, +1.7 GB saved |
@@ -129,6 +135,7 @@ custom = documented performance defaults.
 ```
 
 ### Key Files
+
 | File | Purpose |
 |------|---------|
 | `cuda/tensor_ops_cuda.cu` | The 69 training kernels (~7,400 lines): matmul wrappers, attention, LayerNorm, optimizer, etc. |
@@ -264,6 +271,7 @@ The remaining 73% is inherent overhead from the fused kernel paths (extra bookke
 - Gradient skip: if `grad_norm > threshold` AND `step > warmup_steps`, skip update (zero grads only)
 
 ### 7. Fused Element-wise Kernels
+
 | Kernel | Replaces | Savings |
 |--------|----------|---------|
 | `fused_bias_gelu` | bias_add + GELU activation | 1 launch, 1 read/write |
