@@ -1,0 +1,67 @@
+# Makefile.cuda — CUDA build for GPU-accelerated tensor operations (Phase 5)
+#
+# Requirements:
+#   - NVIDIA GPU (RTX 3090 = sm_86)
+#   - CUDA Toolkit (nvcc, cuBLAS)
+#
+# Usage (from cuda/ or from the repo root -- paths are relative to this file):
+#   make -f Makefile.cuda tensor_ops_cuda.so         # one library (name the target)
+#   make -f cuda/Makefile.cuda tensor_ops_cuda.so    # the same from the repo root
+#   make -f Makefile.cuda          # every library, incl. the CUTLASS ones (~15 s)
+#   make -f Makefile.cuda test     # Build and run CUDA tests
+#   make -f Makefile.cuda clean    # Remove build artifacts
+
+# Invoked from another directory (e.g. `make -f cuda/Makefile.cuda` at the repo root): re-run
+# inside this file's directory, so every source, target and -I path below resolves the same.
+MK_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+ifneq ($(abspath $(CURDIR)),$(MK_DIR))
+.DEFAULT_GOAL := all
+%:
+	@$(MAKE) --no-print-directory -C $(MK_DIR) -f Makefile.cuda $@
+all:
+	@$(MAKE) --no-print-directory -C $(MK_DIR) -f Makefile.cuda all
+.PHONY: all
+else
+
+NVCC ?= nvcc
+CUDA_PATH ?= /usr/local/cuda
+LIBS = -lcublas -lcublasLt
+
+# RTX 3090 = Ampere sm_86. Override for other GPUs:
+#   make -f Makefile.cuda ARCH=sm_80   # A100
+#   make -f Makefile.cuda ARCH=sm_89   # RTX 4090
+#   make -f Makefile.cuda ARCH=sm_90   # H100
+ARCH ?= sm_86
+
+CUTLASS_INC ?= -I third_party/cutlass/include
+CUTLASS_UTIL_INC ?= -I third_party/cutlass/tools/util/include -I third_party/cutlass/tools/util/include/cutlass/util
+CUTLASS_EX37_INC ?= -I third_party/cutlass/examples/37_gemm_layernorm_gemm_fusion -I third_party/cutlass/examples/common
+
+all: tensor_ops_cuda.so tensor_ops_precision.so cutlass_gemm.so cutlass_ln_gemm.so
+
+tensor_ops_cuda.so: tensor_ops_cuda.cu
+	$(NVCC) -shared -Xcompiler -fPIC -O3 -arch=$(ARCH) -o $@ $< $(LIBS)
+	@echo "Built tensor_ops_cuda.so (float32, $(ARCH))"
+
+tensor_ops_precision.so: tensor_ops_precision.cu
+	$(NVCC) -shared -Xcompiler -fPIC -O3 -arch=$(ARCH) -o $@ $< $(LIBS)
+	@echo "Built tensor_ops_precision.so (multi-precision: INT4/INT8/FP8/BF16/FP64/FP128, $(ARCH))"
+
+cutlass_gemm.so: cutlass_gemm.cu
+	$(NVCC) -shared -Xcompiler -fPIC -O3 -arch=$(ARCH) --expt-relaxed-constexpr $(CUTLASS_INC) -o $@ $<
+	@echo "Built cutlass_gemm.so (CUTLASS EVT, $(ARCH))"
+
+cutlass_ln_gemm.so: cutlass_ln_gemm.cu
+	$(NVCC) -shared -Xcompiler -fPIC -O3 -arch=$(ARCH) --expt-relaxed-constexpr $(CUTLASS_INC) $(CUTLASS_UTIL_INC) $(CUTLASS_EX37_INC) -o $@ $<
+	@echo "Built cutlass_ln_gemm.so (GEMM+LN+GEMM fusion, $(ARCH))"
+
+test: tensor_ops_cuda.cu
+	$(NVCC) -DTEST_MAIN -O3 -arch=$(ARCH) -o cuda_test $< $(LIBS)
+	./cuda_test
+
+clean:
+	rm -f tensor_ops_cuda.so tensor_ops_precision.so cutlass_gemm.so cutlass_ln_gemm.so cuda_test
+
+.PHONY: all test clean
+
+endif

@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+*.so
+*.o
+cuda_test
+venv/
+.venv/
+*.log
+logs/
+checkpoints/
+.DS_Store
+.vscode/
+.idea/
+
+# Datasets are downloaded, not stored. The loaders in data/*.py ARE part of the source.
+data/*
+!data/*.py
+
+# CUTLASS is cloned here for the optional CUTLASS kernels (see README)
+cuda/third_party/
