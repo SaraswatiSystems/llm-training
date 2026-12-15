@@ -1,0 +1,22 @@
+# Sidebar of the docs site, in reading order. url is the built page (wiki/Name.md -> /wiki/Name.html).
+- title: Learn
+  pages:
+    - { title: Getting Started, url: /wiki/Getting-Started.html }
+    - { title: Core Concepts, url: /wiki/Core-Concepts.html }
+    - { title: Training Guide, url: /wiki/Training-Guide.html }
+    - { title: Data and Tokenizer, url: /wiki/Data-and-Tokenizer.html }
+    - { title: Checkpoints and Generation, url: /wiki/Checkpoints-and-Generation.html }
+    - { title: Model Architecture, url: /wiki/Model-Architecture.html }
+    - { title: Memory and Precision, url: /wiki/Memory-and-Precision.html }
+    - { title: Python API, url: /wiki/Python-API.html }
+    - { title: Performance, url: /wiki/Performance.html }
+    - { title: Tests and Troubleshooting, url: /wiki/Tests-and-Troubleshooting.html }
+- title: Practise
+  pages:
+    - { title: Practice Labs, url: /wiki/Practice-Labs.html }
+    - { title: Cheat Sheet, url: /wiki/Cheat-Sheet.html }
+- title: Reference
+  pages:
+    - { title: Limitations and FAQ, url: /wiki/Limitations-and-FAQ.html }
+    - { title: Architecture (deep dive), url: /architecture.html }
+    - { title: Optimisation (deep dive), url: /optimisation.html }

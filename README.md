@@ -6,6 +6,12 @@ On an RTX 3090 it matches PyTorch mixed-precision training speed at small batch 
 
 This release contains the training stack only. New here? Read [docs/architecture.md](docs/architecture.md) for how it works, then [docs/optimisation.md](docs/optimisation.md) for the measurements.
 
+## Documentation
+
+Read the documentation at **[saraswatisystems.github.io/llm-training](https://saraswatisystems.github.io/llm-training/)**: step-by-step guides, a cheat sheet and practice labs with solutions.
+
+The same pages are in this repository under [docs/wiki](docs/wiki/index.md).
+
 ## What it is, and what it is not
 
 - **It is** a complete, readable GPT-2 trainer: Small (91.6M), Medium (311M) and Large (719M) have each completed 10,000-step runs on English Wikipedia on a single 24 GB card.
@@ -150,7 +156,7 @@ long-quoted "2.0-2.3x faster than PyTorch" compared our FP16 path against PyTorc
 | `precision/` | Number-format library (INT4 to FP128) with quantize and dequantize kernels |
 | `scripts/` | Dataset download and preparation, and text generation. `generate_gpu.py` reads the GPU trainer's `.npz` checkpoints; `generate_text.py` reads the NumPy trainer's JSON checkpoints |
 | `tests/`, `benchmarks/` | Tests, and the benchmark behind the PyTorch comparison |
-| `docs/` | [architecture.md](docs/architecture.md): how it works. [optimisation.md](docs/optimisation.md): what makes it fast, with measurements |
+| `docs/` | [wiki/](docs/wiki/index.md): guides, cheat sheet and practice labs. [architecture.md](docs/architecture.md): how it works. [optimisation.md](docs/optimisation.md): what makes it fast, with measurements. The rest of the folder is the docs site |
 
 The CUTLASS kernels are optional, are not used by default, and are not built by the quick start. To build them, place CUTLASS v3.7.0 under `cuda/third_party/cutlass` and run `make -f cuda/Makefile.cuda cutlass_gemm.so cutlass_ln_gemm.so`.
 
