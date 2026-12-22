@@ -1,1 +1,6 @@
 numpy>=1.26
+
+# Optional, only for the Hugging Face converter (scripts/hf_release/, tests/test_hf_release_gpt2.py):
+# safetensors
+# tokenizers
+# Optional, only for the PyTorch comparison (benchmarks/benchmark_fair_e2e.py): torch

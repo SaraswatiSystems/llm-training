@@ -700,6 +700,22 @@ class GPTGpu:
         self.lm_head_bias = GpuArray.zeros((vocab_size,))
         self.d_lm_head_bias = GpuArray.zeros((vocab_size,))
         self._cache = None
+        # Micro-batches per optimizer step. The trainer sets it when it
+        # multiplies grad_logits by 1/accum; it only feeds _lm_head_grad_scale.
+        self.grad_accum_steps = 1
+
+    def _lm_head_grad_scale(self, B, S):
+        """Power-of-two scale for the FP16 cast of grad_logits in the LM-head
+        backward: 2^floor(log2(B*S*accum)).
+
+        Mean cross-entropy gives |grad_logits| <= 1/(B*S*accum), so a scaled
+        entry is <= 1 and the unscale (GEMM alpha = 1/scale) is exact. Without
+        it most entries flush to zero in FP16. The scale is fixed, not
+        measured: a caller whose |grad_logits| * scale exceeds 65504 (entries
+        above ~32 at B*S=2048) overflows the cast to inf.
+        """
+        n = int(B) * int(S) * max(1, int(self.grad_accum_steps))
+        return float(1 << (n.bit_length() - 1))
 
     def parameters(self):
         params = []
@@ -772,10 +788,13 @@ class GPTGpu:
 
         # d_x_final = grad_logits @ token_weight — uses FP16 pre-cast weight
         x_2d = x_final.reshape(B * S, D)
-        d_x = gpu.matmul(grad_2d, self.embedding.token_weight_fp16)  # (B*S, D)
+        head_scale = self._lm_head_grad_scale(B, S)
+        d_x = gpu.matmul_grad_scaled(grad_2d, self.embedding.token_weight_fp16,
+                                     head_scale)  # (B*S, D)
 
         # d_token_weight (via weight tying) += grad_logits^T @ x_final
-        gpu.matmul_tn_acc(grad_2d, x_2d, self.embedding.d_token_weight)
+        gpu.matmul_tn_acc_grad_scaled(grad_2d, x_2d, self.embedding.d_token_weight,
+                                      head_scale)
 
         # x_final no longer needed after matmul_tn_acc
         x_final.free()
@@ -946,10 +965,13 @@ class GPTGpu:
 
         # d_x_final = grad_logits @ token_weight
         x_2d = x_final.reshape(B * S, D)
-        d_x = gpu.matmul(grad_2d, self.embedding.token_weight_fp16)
+        head_scale = self._lm_head_grad_scale(B, S)
+        d_x = gpu.matmul_grad_scaled(grad_2d, self.embedding.token_weight_fp16,
+                                     head_scale)
 
         # d_token_weight (via weight tying) += grad_logits^T @ x_final
-        gpu.matmul_tn_acc(grad_2d, x_2d, self.embedding.d_token_weight)
+        gpu.matmul_tn_acc_grad_scaled(grad_2d, x_2d, self.embedding.d_token_weight,
+                                      head_scale)
 
         # x_final no longer needed
         x_final.free()

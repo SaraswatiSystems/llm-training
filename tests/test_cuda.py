@@ -7,7 +7,7 @@ Usage:
     python tests/test_cuda.py --bench  # benchmarks only
 
 Requires: cuda/tensor_ops_cuda.so
-    Build with: cd cuda && make -f Makefile.cuda tensor_ops_cuda.so
+    Build with: make -f cuda/Makefile.cuda tensor_ops_cuda.so   (from the repository root)
 """
 
 import sys
@@ -83,7 +83,7 @@ def test_matmul_batched():
     got = tensor_ops.matmul_3d(A, B)
     # FP16 tensor-core matmul vs a float64 reference: absolute error runs ~1e-2
     # at these shapes, so atol=1e-2 sat ON the median (measured over 300 draws:
-    # median 0.0095, p99 0.0125, max 0.0139). Matches test_matmul_2d's N4 retune.
+    # median 0.0095, p99 0.0125, max 0.0139). Matches test_matmul_2d's retune.
     assert np.allclose(expected, got, atol=5e-2, rtol=2e-3), \
         f"max diff: {np.max(np.abs(expected - got))}"
     print("PASS")

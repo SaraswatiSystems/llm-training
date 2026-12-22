@@ -12,6 +12,18 @@ Read the documentation at **[saraswatisystems.github.io/llm-training](https://sa
 
 The same pages are in this repository under [docs/wiki](docs/wiki/index.md).
 
+## Trained models
+
+Three models trained with this code on English Wikipedia (context 1024, vocabulary 8,192) are on Hugging Face:
+
+| Model | Parameters | Training | Validation loss (nats per token) |
+|---|---|---|---|
+| [gpt2-large-wiki-1024](https://huggingface.co/saraswatisystems/gpt2-large-wiki-1024) | 720M | 200,000 steps | 2.7741 ± 0.0050 |
+| [gpt2-medium-wiki-1024](https://huggingface.co/saraswatisystems/gpt2-medium-wiki-1024) | 312M | 100,000 steps | 2.8679 ± 0.0040 |
+| [gpt2-small-wiki-1024](https://huggingface.co/saraswatisystems/gpt2-small-wiki-1024) | 92M | 10,000 steps | 3.4849 ± 0.0023 |
+
+Each is one seed, scored on about 2,000 batches spread over the validation split with `scripts/eval_full_val.py`. They were trained with version 1.0.1 of this code; version 1.0.0 has gradient bugs that 1.0.1 fixes (see [CHANGELOG.md](CHANGELOG.md)). `scripts/hf_release/` converts a checkpoint to `safetensors`.
+
 ## What it is, and what it is not
 
 - **It is** a complete, readable GPT-2 trainer: Small (91.6M), Medium (311M) and Large (719M) have each completed 10,000-step runs on English Wikipedia on a single 24 GB card.
@@ -59,19 +71,19 @@ After 200 steps the validation loss is about 6.9 and the samples are word salad;
 ```bash
 # GPT-2 Small (91.6M)
 python training/train_gpt2_gpu.py --d_model 768 --n_heads 12 --n_layers 12 \
-    --batch_size 32 --learning_rate 3e-4
+    --batch_size 32 --learning_rate 1.5e-4
 
 # GPT-2 Medium (311M)
 python training/train_gpt2_gpu.py --d_model 1024 --n_heads 16 --n_layers 24 \
     --batch_size 8 --learning_rate 1e-4 --warmup_steps 500 --grad_skip 10.0
 
-# GPT-2 Large (719M); --fp16_cache is needed to fit B=14 in 24 GB
+# GPT-2 Large (719M)
 python training/train_gpt2_gpu.py --d_model 1280 --n_heads 20 --n_layers 36 \
-    --batch_size 14 --learning_rate 1e-4 --warmup_steps 500 --grad_skip 10.0 \
+    --batch_size 8 --learning_rate 6e-5 --warmup_steps 500 --grad_skip 100 \
     --fp16_cache
 ```
 
-For Medium and Large, keep the learning rate at 1e-4 and `--grad_skip 10.0`; 3e-4 diverges.
+These are the settings the published models were trained with (version 1.0.1). Small: 1.5e-4 is better than the trainer default of 3e-4. Medium: 1e-4 with 500 warm-up steps; `scripts/train_medium.sh` runs this recipe. Large: 6e-5 with 500 warm-up steps; 1e-4 stalled twice. For context 1024 add `--max_seq_len 1024` and lower the batch size (Medium 4, Large 2 on 24 GB).
 
 Rules for your own model sizes:
 
@@ -104,6 +116,9 @@ Do not run a second GPU job while training: VRAM pressure has caused divergence.
 | `--fp16_cache` | OFF | Cache activations as FP16; enable for Large |
 | `--recompute` | OFF | Recompute the FFN in backward, trading speed for VRAM |
 | `--grad_skip N` | OFF | Skip the optimizer step when the gradient norm exceeds N |
+| `--grad_skip_abort N` | 200 | With `--grad_skip`: exit with status 3 after N skipped steps in a row |
+| `--overwrite_checkpoints` | OFF | Allow a new run to start in a directory that already holds checkpoints |
+| `--pack_docs` | OFF | Experimental: one document boundary mask per row in streaming mode. Packed training is not validated; see KNOWN_ISSUES.md |
 | `--bf16_mv` | OFF | BF16 Adam moments with stochastic rounding (verified on Small and Medium only) |
 
 The benchmark numbers below assume the defaults in this table.
@@ -190,6 +205,11 @@ Each test is a standalone script, run from the repository root:
 python tests/test_train_smoke.py       # 20 training steps, loss must fall
 python tests/test_cuda.py              # kernel correctness vs NumPy
 python tests/test_flash_attention.py
+python tests/test_flash_attention_small_grad.py    # backward pass with small gradients (1.0.1 fix)
+python tests/test_flash_attention_packed_docs.py   # document masks (1.0.1 fix)
+python tests/test_flash_attention_odd_seq.py       # context lengths that are not multiples of 64 (1.0.1 fix)
+python tests/test_doc_packing_loader.py            # CPU only
+python tests/test_hf_release_gpt2.py               # converter; needs safetensors and tokenizers
 python tests/test_bf16_moments.py
 python tests/test_oom_fails_loud.py
 python tests/test_precision.py         # needs: make -f cuda/Makefile.cuda tensor_ops_precision.so

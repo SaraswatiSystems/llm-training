@@ -470,6 +470,191 @@ def create_packed_streaming_dataloaders(token_file_path, seq_len, batch_size,
 
 
 # ============================================================
+# Document packing v2 (opt-in, trainer flag --pack_docs)
+# ============================================================
+
+class DocPackedStreamingDataLoader:
+    """
+    Packs whole documents into fixed (B, S) rows; opt-in successor of
+    PackedStreamingDataLoader (which is left untouched).
+
+    Differences from PackedStreamingDataLoader:
+      * EOS is KEPT as the last token of its document (the model learns to end).
+      * No token is dropped: 1-token documents are kept and a document that
+        spans a chunk boundary is carried over instead of being cut in two.
+      * Shuffling uses a private random.Random(seed) when a seed is given.
+      * Per-row boundary metadata is available from iter_with_meta().
+
+    The token stream is the documents in (optionally chunk-shuffled) order.
+    Row r is stream[r*S : r*S+S], its target is stream[r*S+1 : r*S+S+1], so
+    every stream token is an input exactly once. Dropped at the end of an
+    epoch only: the tail that cannot fill a row (< S+1 tokens) and the rows
+    of an incomplete last batch.
+
+    __iter__ yields (inputs, targets, doc_ids), the 3-tuple the trainer
+    already handles; doc_ids[b][s] is 0 for the first document in the row and
+    grows by one at each document start, which is what
+    gpu.wmma_flash_attention_forward(..., doc_ids=) expects (see `_docs` in
+    tests/test_flash_attention_packed_docs.py).
+
+    iter_with_meta() yields (inputs, targets, doc_ids, meta) with
+      meta["doc_starts"][b]    positions 1..S-1 where a new document starts
+      meta["continues"][b]     True if position 0 continues a document begun
+                               in an earlier row (a document longer than S)
+      meta["pos_ids"][b]       position inside the row-local document segment
+      meta["target_mask"][b]   1 if the target belongs to the same document
+                               as the input, 0 for a cross-document target
+                               (the position holding an EOS, when one follows)
+    pos_ids and target_mask have no consumer in the model yet (no ignore index
+    in the loss, no position-id input in Embedding.forward).
+    """
+
+    EOS_ID = 3
+
+    def __init__(self, dataset, batch_size, seq_len, shuffle=False, seed=None,
+                 eos_id=None):
+        self.dataset = dataset
+        self.batch_size = batch_size
+        self.seq_len = seq_len
+        self.shuffle = shuffle
+        self.eos_id = self.EOS_ID if eos_id is None else eos_id
+        self._rng = random.Random(seed) if seed is not None else random
+
+    def __len__(self):
+        total_tokens = self.dataset.total_tokens
+        return max(1, total_tokens // (self.batch_size * self.seq_len))
+
+    def iter_docs(self):
+        """Yield (tokens, is_doc_start). tokens is array('I'). A document that
+        holds no EOS within a whole chunk comes out in pieces: the first with
+        is_doc_start=True, the later ones False, never reordered by shuffle."""
+        eos = self.eos_id
+        carry = _arr.array('I')
+        mid_doc = False          # a piece of the current document was already yielded
+        for _ci, chunk in self.dataset.iter_chunks():
+            docs = []
+            start = 0
+            while True:
+                try:
+                    i = chunk.index(eos, start)
+                except ValueError:
+                    break
+                docs.append(chunk[start:i + 1])
+                start = i + 1
+            tail = chunk[start:]
+            if not docs:
+                # No EOS in this chunk: emit it as a piece so memory stays bounded.
+                piece = carry + tail
+                carry = _arr.array('I')
+                if len(piece):
+                    yield piece, not mid_doc
+                    mid_doc = True
+                continue
+            if len(carry):
+                docs[0] = carry + docs[0]
+            if mid_doc:
+                yield docs[0], False
+                docs = docs[1:]
+                mid_doc = False
+            if self.shuffle:
+                self._rng.shuffle(docs)
+            for d in docs:
+                yield d, True
+            carry = tail
+        if len(carry):
+            yield carry, not mid_doc
+
+    def iter_with_meta(self):
+        S = self.seq_len
+        B = self.batch_size
+        inputs, targets, doc_ids = [], [], []
+        m_starts, m_cont, m_pos, m_mask = [], [], [], []
+
+        buf = _arr.array('i')    # pending token stream
+        starts = []              # buffer indices where a document starts (ascending)
+        off = 0                  # buffer index of the next row
+        si = 0                   # first entry of `starts` that is >= off
+
+        for tokens, is_start in self.iter_docs():
+            if is_start:
+                starts.append(len(buf))
+            buf.frombytes(tokens.tobytes())   # uint32 -> int32, ids are < 2**31
+
+            while len(buf) - off >= S + 1:
+                cont = not (si < len(starts) and starts[si] == off)
+                if not cont:
+                    si += 1
+                row_starts = []
+                while si < len(starts) and starts[si] < off + S:
+                    row_starts.append(starts[si] - off)
+                    si += 1
+                next_row_starts_doc = si < len(starts) and starts[si] == off + S
+
+                dids = _arr.array('i')
+                pos = _arr.array('i')
+                mask = _arr.array('i', [1]) * S
+                cuts = [0] + row_starts + [S]
+                for k in range(len(cuts) - 1):
+                    n = cuts[k + 1] - cuts[k]
+                    dids.extend(_arr.array('i', [k]) * n)
+                    pos.extend(_arr.array('i', range(n)))
+                for st in row_starts:
+                    mask[st - 1] = 0
+                if next_row_starts_doc:
+                    mask[S - 1] = 0
+
+                inputs.append(buf[off:off + S])
+                targets.append(buf[off + 1:off + S + 1])
+                doc_ids.append(dids)
+                m_starts.append(row_starts)
+                m_cont.append(cont)
+                m_pos.append(pos)
+                m_mask.append(mask)
+                off += S
+
+                if len(inputs) == B:
+                    yield (inputs, targets, doc_ids,
+                           {"doc_starts": m_starts, "continues": m_cont,
+                            "pos_ids": m_pos, "target_mask": m_mask})
+                    inputs, targets, doc_ids = [], [], []
+                    m_starts, m_cont, m_pos, m_mask = [], [], [], []
+
+            if off:
+                del buf[:off]
+                starts = [s - off for s in starts[si:]]
+                si = 0
+                off = 0
+
+    def __iter__(self):
+        for inputs, targets, doc_ids, _meta in self.iter_with_meta():
+            yield inputs, targets, doc_ids
+
+
+def create_doc_packed_streaming_dataloaders(token_file_path, seq_len, batch_size,
+                                            chunk_size=100_000, train_split=0.9,
+                                            seed=None, pack_val=False):
+    """Train loader = DocPackedStreamingDataLoader over exactly the train range
+    of create_streaming_dataloaders. Val loader = the UNPACKED loader of
+    create_streaming_dataloaders unless pack_val, so validation loss stays
+    comparable with unpacked runs (decision 2026-12-17).
+
+    Returns:
+        (train_loader, val_loader)
+    """
+    plain_train, plain_val = create_streaming_dataloaders(
+        token_file_path, seq_len, batch_size,
+        chunk_size=chunk_size, train_split=train_split)
+    train_loader = DocPackedStreamingDataLoader(
+        plain_train.dataset, batch_size, seq_len, shuffle=True, seed=seed)
+    if pack_val:
+        val_loader = DocPackedStreamingDataLoader(
+            plain_val.dataset, batch_size, seq_len, shuffle=False)
+    else:
+        val_loader = plain_val
+    return train_loader, val_loader
+
+
+# ============================================================
 # Blob-backed streaming (stores tokens in database blob storage)
 # ============================================================
 

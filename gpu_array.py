@@ -279,7 +279,7 @@ _lib.cuda_fused_adamw_step_fp16mv.argtypes = [
     ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,  # wd, bc1, bc2, max_norm
     _c_void_p, ctypes.c_int]  # fp16_ptrs, has_fp16
 
-# BF16 m/v variant with stochastic rounding (roadmap N9). Same args as the FP16
+# BF16 m/v variant with stochastic rounding. Same args as the FP16
 # variant plus a trailing `step` (1-based) that keys the SR hash.
 _lib.cuda_fused_adamw_step_bf16mv.restype = ctypes.c_float
 _lib.cuda_fused_adamw_step_bf16mv.argtypes = [
@@ -368,6 +368,16 @@ _lib.cuda_check_inf_nan_dev.argtypes = [_c_void_p, ctypes.c_int]
 _lib.cuda_matmul_2d_fp16mix_dev.restype = None
 _lib.cuda_matmul_2d_fp16mix_dev.argtypes = [_c_void_p, _c_void_p, _c_void_p,
                                               ctypes.c_int, ctypes.c_int, ctypes.c_int]
+# LM-head backward: gradient operand cast as half(A * scale), alpha = 1/scale
+# (LM-head power-of-two gradient scale). scale is a power of two.
+_lib.cuda_matmul_2d_fp16mix_scaled_dev.restype = None
+_lib.cuda_matmul_2d_fp16mix_scaled_dev.argtypes = [_c_void_p, _c_void_p, _c_void_p,
+                                                     ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                                     ctypes.c_float]
+_lib.cuda_matmul_2d_fp16_tn_acc_scaled_dev.restype = None
+_lib.cuda_matmul_2d_fp16_tn_acc_scaled_dev.argtypes = [_c_void_p, _c_void_p, _c_void_p,
+                                                         ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                                         ctypes.c_float]
 _lib.cuda_matmul_2d_fp16mix_nt_dev.restype = None
 _lib.cuda_matmul_2d_fp16mix_nt_dev.argtypes = [_c_void_p, _c_void_p, _c_void_p,
                                                  ctypes.c_int, ctypes.c_int, ctypes.c_int]
@@ -516,7 +526,8 @@ _lib.cuda_ffn_backward_fp16fullcache_dev.argtypes = [
     _c_void_p, _c_void_p, _c_void_p, _c_void_p,  # dW2, db2, dW1, db1
     _c_void_p, _c_void_p,  # d_hidden_pre_buf, grad_x_buf
     ctypes.c_int, ctypes.c_int, ctypes.c_int,  # BS, D, d_ff
-    _c_void_p]  # x_2d_h_opt (nullable)
+    _c_void_p,  # x_2d_h_opt (nullable)
+    _c_void_p]  # hidden_pre_aux_buf (FP32 DGELU AUX scratch, must not alias d_hidden_pre_buf)
 
 # cuBLASLt autotuner enable
 _lib.cuda_enable_autotune.restype = None
@@ -1063,10 +1074,10 @@ class GpuArrayFP16:
 
 
 class GpuArrayBF16:
-    """BF16 (bfloat16) array on GPU. Used for Adam m/v moment buffers (roadmap N9).
+    """BF16 (bfloat16) array on GPU. Used for Adam m/v moment buffers.
 
     Same 2 bytes/element as FP16 but with FP32's 8-bit exponent, so Adam's v
-    cannot underflow to zero the way it does in FP16 (bug-fp16-adam-moments).
+    cannot underflow to zero the way it does in FP16 (FP16 Adam moments diverge).
     The coarse 8-bit mantissa is handled by stochastic rounding *inside the
     optimizer kernel*, not here: the casts below are one-off (checkpoint
     load/save, tests) where round-to-nearest is fine.
@@ -1331,6 +1342,43 @@ class GpuOps:
                 _lib.cuda_matmul_2d_tn_acc_dev(a.ptr, b.ptr, c.ptr, M, K, N)
             return c
         raise ValueError(f"matmul_tn_acc unsupported: {a.shape}")
+
+    @staticmethod
+    def matmul_grad_scaled(a, b_fp16, scale):
+        """C = A @ B for a small-magnitude FP32 gradient A and a pre-cast FP16
+        weight B: A is cast as half(A * scale) and the GEMM alpha is 1/scale.
+
+        scale must be a power of two with |A| * scale inside the FP16 range
+        (LM-head backward: |grad_logits| <= 1/(B*S*accum), scale <= B*S*accum).
+        Like matmul() with an FP16 B, this is an FP16 GEMM whatever
+        _fp16_matmul says. Always cuBLAS (no CUTLASS variant). A B that is not
+        FP16 takes the unscaled matmul()."""
+        if not isinstance(b_fp16, GpuArrayFP16):
+            return GpuOps.matmul(a, b_fp16)
+        M, K = a.shape
+        K2, N = b_fp16.shape
+        assert K == K2
+        out = GpuArray.empty((M, N))
+        _lib.cuda_matmul_2d_fp16mix_scaled_dev(a.ptr, b_fp16.ptr, out.ptr, M, K, N,
+                                               float(scale))
+        return out
+
+    @staticmethod
+    def matmul_tn_acc_grad_scaled(a, b, c, scale):
+        """C += A^T @ B with the gradient operand A cast as half(A * scale)
+        and alpha = 1/scale; B is cast unscaled. scale as in
+        matmul_grad_scaled. With _fp16_matmul=False this is the plain FP32
+        accumulate and scale is ignored. Always cuBLAS (no CUTLASS variant)."""
+        if a.ndim == 2:
+            K, M = a.shape
+            N = b.shape[1]
+            if _fp16_matmul:
+                _lib.cuda_matmul_2d_fp16_tn_acc_scaled_dev(a.ptr, b.ptr, c.ptr, M, K, N,
+                                                           float(scale))
+            else:
+                _lib.cuda_matmul_2d_tn_acc_dev(a.ptr, b.ptr, c.ptr, M, K, N)
+            return c
+        raise ValueError(f"matmul_tn_acc_grad_scaled unsupported: {a.shape}")
 
     @staticmethod
     def matmul_tn_acc_bgrad(a, b, c, bgrad):
@@ -2188,9 +2236,13 @@ class GpuOps:
                                     dW2, db2, dW1, db1,
                                     D, d_ff, x_2d_h=None):
         """FFN backward with FULL FP16 cache — hidden_h and hidden_pre_h are FP16.
-        Eliminates all standalone _restore_fp32() casts."""
+        Eliminates all standalone _restore_fp32() casts.
+        hidden_pre_aux holds the FP32 hidden_pre for the cuBLASLt DGELU AUX input; it
+        must be a buffer separate from d_hidden_pre_buf (the DGELU output), otherwise
+        GELU' is read from overwritten memory (the FFN full-cache DGELU AUX alias bug)."""
         BS = grad_2d.size // D
         d_hidden_pre_buf = GpuArray.empty((BS, d_ff))
+        hidden_pre_aux = GpuArray.empty((BS, d_ff))
         grad_x = GpuArray.empty((BS, D))
         _lib.cuda_ffn_backward_fp16fullcache_dev(
             grad_2d.ptr, x_2d.ptr,
@@ -2199,8 +2251,10 @@ class GpuOps:
             dW2.ptr, db2.ptr, dW1.ptr, db1.ptr,
             d_hidden_pre_buf.ptr, grad_x.ptr,
             BS, D, d_ff,
-            x_2d_h.ptr if x_2d_h is not None else None)
+            x_2d_h.ptr if x_2d_h is not None else None,
+            hidden_pre_aux.ptr)
         d_hidden_pre_buf.free()
+        hidden_pre_aux.free()
         return grad_x
 
     @staticmethod

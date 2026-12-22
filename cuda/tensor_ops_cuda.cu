@@ -34,11 +34,11 @@ namespace cg = cooperative_groups;
 /* ================================================================
  * Error checking macro
  * ================================================================ */
-/* Sticky error flag (roadmap: task-fail-loud-oom).
+/* Sticky error flag (fail loudly on out-of-memory).
  *
  * CUDA_CHECK used to fprintf and fall through, so a failed cudaMalloc returned
  * NULL and training carried on printing plausible numbers from a run that never
- * allocated its memory (found 2026-09-21 by benchmark-verifier; the tell was
+ * allocated its memory (found 2026-09-21 in a benchmark re-run; the tell was
  * "Grad: 0.00" next to a healthy-looking tok/s).
  *
  * The store below sits INSIDE the already-existing failure branch, so a healthy
@@ -1237,13 +1237,14 @@ __global__ void cross_entropy_kernel(
         loss_out[sample] = -(row[target] - row_max) + logf(total);
     }
 
-    /* Gradient: softmax / N, with -1/N at target */
+    /* Gradient: softmax / N, with -1/N at target.  The thread that owns
+     * column `target` applies the -1/N itself: a separate write from thread 0
+     * raced with the owner's scaling (no barrier between them) and gave a
+     * lost or unscaled target term on some rows. */
     for (int j = tid; j < V; j += blockDim.x) {
-        grow[j] = grow[j] * inv_total * inv_N;
-    }
-    /* Subtract 1/N at target index */
-    if (tid == 0) {
-        grow[target] -= inv_N;
+        float g = grow[j] * inv_total * inv_N;
+        if (j == target) g = __fsub_rn(g, inv_N);
+        grow[j] = g;
     }
 }
 
@@ -2209,14 +2210,14 @@ __global__ void multi_adamw_kernel_gpu_norm_fp16mv(
     }
 }
 
-/* ---- BF16 m/v with stochastic rounding (roadmap N9) ----
+/* ---- BF16 m/v with stochastic rounding ----
  * BF16 keeps FP32's 8-bit exponent, so v cannot underflow the way it does in
- * FP16 (exp-fp16-adam-moments / bug-fp16-adam-moments: v -> 0, update = lr*m/eps).
+ * FP16 (FP16 Adam moments: v -> 0, update = lr*m/eps).
  * But BF16's 8-bit mantissa is too coarse for round-to-nearest: its half-ulp
  * (3.9e-3 relative) exceeds Adam's per-step dv/v = (1-beta2)*(g^2/v - 1) ~ 1e-3,
  * so under RTN every decaying update rounds back to the stored value and v
  * becomes a monotone running max -> the effective LR only ever ratchets down
- * (exp-bf16-rtn-adam-moments, rejected analytically 2026-09-15).
+ * (BF16 round-to-nearest moments, rejected analytically 2026-09-15).
  * Stochastic rounding fixes exactly that: E[stored] == val, so v decays in
  * expectation and the residual is zero-mean noise (~0.4% rms on v, ~0.2% on
  * sqrt(v_hat)), which averages out over steps. */
@@ -2974,6 +2975,21 @@ __global__ void fp32_to_fp16_kernel(const float* __restrict__ in,
     }
 }
 
+/* FP32 -> FP16 conversion with a pre-multiply: out = half(in * scale).
+ * Used by the LM-head backward (power-of-two gradient scale): grad_logits
+ * entries are <= 1/(B*S*accum) and mostly flush to zero or land in the FP16
+ * subnormal range when cast unscaled. scale is a power of two chosen on the
+ * host, so in*scale is exact in FP32 and the 1/scale folded into the GEMM
+ * alpha undoes it exactly. */
+__global__ void fp32_to_fp16_scaled_kernel(const float* __restrict__ in,
+                                            __half* __restrict__ out, int n,
+                                            float scale) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        out[idx] = __float2half(in[idx] * scale);
+    }
+}
+
 /* FP16 → FP32 conversion kernel */
 __global__ void fp16_to_fp32_kernel(const __half* __restrict__ in,
                                      float* __restrict__ out, int n) {
@@ -3127,6 +3143,31 @@ void cuda_matmul_2d_fp16_tn_acc_dev(const float* d_A, const float* d_B, float* d
     __half *d_Ah, *d_Bh;
     _cast_inputs_fp16(d_A, d_B, &d_Ah, &d_Bh, K * M, K * N);
     float alpha = 1.0f, beta = 1.0f;
+    CUBLAS_CHECK(cublasGemmEx(cublas_handle,
+        CUBLAS_OP_N, CUBLAS_OP_T, N, M, K, &alpha,
+        d_Bh, CUDA_R_16F, N,
+        d_Ah, CUDA_R_16F, M,
+        &beta,
+        d_C, CUDA_R_32F, N,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+}
+
+/* C(FP32) += A^T @ B with the gradient operand A cast as half(A * scale) and
+ * alpha = 1/scale (beta = 1). Same GEMM as cuda_matmul_2d_fp16_tn_acc_dev;
+ * only A is scaled (B is an activation of ordinary magnitude). scale must be
+ * a power of two with |A * scale| inside the FP16 range. LM-head dWte only. */
+void cuda_matmul_2d_fp16_tn_acc_scaled_dev(const float* d_A, const float* d_B, float* d_C,
+                                             int M, int K, int N, float scale) {
+    ensure_cublas();
+    int sizeA = K * M, sizeB = K * N;
+    __half* ws = _get_fp16_ws((size_t)sizeA + (size_t)sizeB);
+    __half* d_Ah = ws;
+    __half* d_Bh = ws + sizeA;
+    int gA = (sizeA + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    int gB = (sizeB + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    fp32_to_fp16_scaled_kernel<<<gA, BLOCK_SIZE, 0, _stream>>>(d_A, d_Ah, sizeA, scale);
+    fp32_to_fp16_kernel<<<gB, BLOCK_SIZE, 0, _stream>>>(d_B, d_Bh, sizeB);
+    float alpha = 1.0f / scale, beta = 1.0f;
     CUBLAS_CHECK(cublasGemmEx(cublas_handle,
         CUBLAS_OP_N, CUBLAS_OP_T, N, M, K, &alpha,
         d_Bh, CUDA_R_16F, N,
@@ -3293,6 +3334,27 @@ void cuda_matmul_2d_fp16mix_dev(const float* d_A, const void* d_Bh, float* d_C,
     __half* d_Ah;
     _cast_A_only_fp16(d_A, &d_Ah, M * K);
     float alpha = 1.0f, beta = 0.0f;
+    CUBLAS_CHECK(cublasGemmEx(cublas_handle,
+        CUBLAS_OP_N, CUBLAS_OP_N, N, M, K, &alpha,
+        (const __half*)d_Bh, CUDA_R_16F, N,
+        d_Ah, CUDA_R_16F, K,
+        &beta,
+        d_C, CUDA_R_32F, N,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+}
+
+/* C(FP32) = (1/scale) * (half(A * scale) @ B(FP16)). Same GEMM as
+ * cuda_matmul_2d_fp16mix_dev with the FP32 operand A scaled in the cast and
+ * the scale undone in alpha. scale must be a power of two with |A * scale|
+ * inside the FP16 range. LM-head dX only. */
+void cuda_matmul_2d_fp16mix_scaled_dev(const float* d_A, const void* d_Bh, float* d_C,
+                                        int M, int K, int N, float scale) {
+    ensure_cublas();
+    int sizeA = M * K;
+    __half* d_Ah = _get_fp16_ws(sizeA);
+    int g = (sizeA + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    fp32_to_fp16_scaled_kernel<<<g, BLOCK_SIZE, 0, _stream>>>(d_A, d_Ah, sizeA, scale);
+    float alpha = 1.0f / scale, beta = 0.0f;
     CUBLAS_CHECK(cublasGemmEx(cublas_handle,
         CUBLAS_OP_N, CUBLAS_OP_N, N, M, K, &alpha,
         (const __half*)d_Bh, CUDA_R_16F, N,
@@ -4727,7 +4789,9 @@ __global__ void wmma_flash_attention_fwd_kernel(
                 /* Online softmax: combine with previous tiles */
                 float prev_max = m_s[row];
                 float new_max = fmaxf(prev_max, tile_max);
-                float correction = __expf(prev_max - new_max);
+                /* Fully masked so far (packed doc starting in a later tile):
+                 * new_max == -inf and exp(-inf - -inf) would be NaN. Keep O/l at 0. */
+                float correction = (new_max == -INFINITY) ? 1.0f : __expf(prev_max - new_max);
 
                 /* Compute exp(score - new_max) */
                 float exp0 = (s0 > -INFINITY) ? __expf(s0 - new_max) : 0.0f;
@@ -4904,13 +4968,49 @@ __global__ void wmma_flash_attention_bwd_kernel(
     float* dK_bh = dK + bh * S * dk;
     float* dV_bh = dV + bh * S * dk;
 
-    /* ---- Load Q tile (FP32→FP16, pre-scaled) and dO tile ---- */
+    /* ---- Per-block power-of-two scale for dO (FP16 underflow fix) ----
+     * dO carries the loss's 1/N, so unscaled it is subnormal in FP16 and dS
+     * (FP16) is quantised with a systematic bias. Scale dO (and D) by
+     * s = 2^-e so that max|dO| over this Q tile lands in [0.5, 1); dS, dQ,
+     * dK, dV then carry the factor s and are unscaled by inv_s (exact in
+     * FP32) where they leave the block. Non-finite dO -> s = 1.
+     * D_s[0..15] is scratch here: D itself is written only after the
+     * __syncthreads() that follows the last read below. */
+    float do_s, do_inv_s;
+    {
+        float mx = 0.0f;
+        for (int i = tid; i < WMMA_BR * dk; i += 512) {
+            int r = i / dk, d = i % dk;
+            if (r < q_len) {
+                float a = fabsf(dO_bh[(q_start + r) * dk + d]);
+                if (!(a <= 3.402823466e+38f)) a = INFINITY;   /* NaN/Inf -> Inf */
+                mx = fmaxf(mx, a);
+            }
+        }
+        for (int offset = 16; offset > 0; offset >>= 1)
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, offset));
+        if (lane_id == 0) D_s[warp_id] = mx;
+        __syncthreads();
+        float maxabs = 0.0f;
+        for (int w = 0; w < 16; w++) maxabs = fmaxf(maxabs, D_s[w]);
+        __syncthreads();
+        int e = 0;
+        do_s = 1.0f; do_inv_s = 1.0f;
+        if (maxabs > 0.0f && isfinite(maxabs)) {
+            frexpf(maxabs, &e);
+            e = max(-100, min(100, e));
+            do_s = ldexpf(1.0f, -e);
+            do_inv_s = 1.0f / do_s;
+        }
+    }
+
+    /* ---- Load Q tile (FP32→FP16, pre-scaled) and dO tile (scaled by do_s) ---- */
     for (int i = tid; i < WMMA_BR * dk; i += 512) {
         int r = i / dk, d = i % dk;
         float q_val = (r < q_len) ? Q_bh[(q_start + r) * dk + d] * scale : 0.0f;
         float do_val = (r < q_len) ? dO_bh[(q_start + r) * dk + d] : 0.0f;
         Q_s[i]  = __float2half(q_val);
-        dO_s[i] = __float2half(do_val);
+        dO_s[i] = __float2half(do_val * do_s);
     }
 
     /* Initialize dQ accumulator to zero */
@@ -4934,7 +5034,7 @@ __global__ void wmma_flash_attention_bwd_kernel(
             }
             for (int offset = 16; offset > 0; offset >>= 1)
                 d_val += __shfl_down_sync(0xffffffff, d_val, offset);
-            if (lane_id == 0) D_s[row] = d_val;
+            if (lane_id == 0) D_s[row] = d_val * do_s;
         }
     }
     __syncthreads();
@@ -4980,7 +5080,14 @@ __global__ void wmma_flash_attention_bwd_kernel(
         /* ==== Phase 2: Recompute P = exp(S - M) / L, store FP16 in Ph_dSh ==== */
         for (int local_r = 0; local_r < 4; local_r++) {
             int row = warp_id * 4 + local_r;
-            if (row >= q_len) continue;
+            if (row >= q_len) {
+                /* Partial last Q tile: zero the padded rows so the P^T@dO and
+                 * dS^T@Q WMMAs never read stale (possibly Inf/NaN) smem. Phase 5
+                 * skips these rows, so they stay 0 as dS too. */
+                Ph_dSh[row * WMMA_BC + lane_id * 2]     = __float2half(0.0f);
+                Ph_dSh[row * WMMA_BC + lane_id * 2 + 1] = __float2half(0.0f);
+                continue;
+            }
             int global_q = q_start + row;
             float mi = m_s[row];
             float inv_l = (l_s[row] > 0.0f) ? (1.0f / l_s[row]) : 0.0f;
@@ -5033,7 +5140,7 @@ __global__ void wmma_flash_attention_bwd_kernel(
         for (int i = tid; i < WMMA_BC * dk; i += 512) {
             int r = i / dk, d = i % dk;
             if (r < kv_len)
-                atomicAdd(&dV_bh[(kv_start + r) * dk + d], S_s[i]);
+                atomicAdd(&dV_bh[(kv_start + r) * dk + d], S_s[i] * do_inv_s);
         }
         __syncthreads();
 
@@ -5116,7 +5223,7 @@ __global__ void wmma_flash_attention_bwd_kernel(
         for (int i = tid; i < WMMA_BC * dk; i += 512) {
             int r = i / dk, d = i % dk;
             if (r < kv_len)
-                atomicAdd(&dK_bh[(kv_start + r) * dk + d], S_s[i]);
+                atomicAdd(&dK_bh[(kv_start + r) * dk + d], S_s[i] * do_inv_s);
         }
         __syncthreads();
     }
@@ -5125,7 +5232,7 @@ __global__ void wmma_flash_attention_bwd_kernel(
     for (int i = tid; i < WMMA_BR * dk; i += 512) {
         int r = i / dk, d = i % dk;
         if (r < q_len) {
-            dQ_bh[(q_start + r) * dk + d] = dQ_s[i] * scale;
+            dQ_bh[(q_start + r) * dk + d] = dQ_s[i] * (scale * do_inv_s);
         }
     }
 }
@@ -5214,13 +5321,49 @@ __global__ void wmma_flash_attention_bwd_fp16qkv_kernel(
     float* dK_bh = dK + bh * S * dk;
     float* dV_bh = dV + bh * S * dk;
 
-    /* Load Q tile: FP16 → scale → FP16 shared. dO tile: FP32 → FP16 shared */
+    /* ---- Per-block power-of-two scale for dO (FP16 underflow fix) ----
+     * dO carries the loss's 1/N, so unscaled it is subnormal in FP16 and dS
+     * (FP16) is quantised with a systematic bias. Scale dO (and D) by
+     * s = 2^-e so that max|dO| over this Q tile lands in [0.5, 1); dS, dQ,
+     * dK, dV then carry the factor s and are unscaled by inv_s (exact in
+     * FP32) where they leave the block. Non-finite dO -> s = 1.
+     * D_s[0..15] is scratch here: D itself is written only after the
+     * __syncthreads() that follows the last read below. */
+    float do_s, do_inv_s;
+    {
+        float mx = 0.0f;
+        for (int i = tid; i < WMMA_BR * dk; i += 512) {
+            int r = i / dk, d = i % dk;
+            if (r < q_len) {
+                float a = fabsf(dO_bh[(q_start + r) * dk + d]);
+                if (!(a <= 3.402823466e+38f)) a = INFINITY;   /* NaN/Inf -> Inf */
+                mx = fmaxf(mx, a);
+            }
+        }
+        for (int offset = 16; offset > 0; offset >>= 1)
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, offset));
+        if (lane_id == 0) D_s[warp_id] = mx;
+        __syncthreads();
+        float maxabs = 0.0f;
+        for (int w = 0; w < 16; w++) maxabs = fmaxf(maxabs, D_s[w]);
+        __syncthreads();
+        int e = 0;
+        do_s = 1.0f; do_inv_s = 1.0f;
+        if (maxabs > 0.0f && isfinite(maxabs)) {
+            frexpf(maxabs, &e);
+            e = max(-100, min(100, e));
+            do_s = ldexpf(1.0f, -e);
+            do_inv_s = 1.0f / do_s;
+        }
+    }
+
+    /* Load Q tile: FP16 → scale → FP16 shared. dO tile: FP32 → ×do_s → FP16 shared */
     for (int i = tid; i < WMMA_BR * dk; i += 512) {
         int r = i / dk, d = i % dk;
         float q_val = (r < q_len) ? __half2float(Q_bh[(q_start + r) * dk + d]) * scale : 0.0f;
         float do_val = (r < q_len) ? dO_bh[(q_start + r) * dk + d] : 0.0f;
         Q_s[i]  = __float2half(q_val);
-        dO_s[i] = __float2half(do_val);
+        dO_s[i] = __float2half(do_val * do_s);
     }
 
     for (int i = tid; i < WMMA_BR * dk; i += 512) {
@@ -5242,7 +5385,7 @@ __global__ void wmma_flash_attention_bwd_fp16qkv_kernel(
             }
             for (int offset = 16; offset > 0; offset >>= 1)
                 d_val += __shfl_down_sync(0xffffffff, d_val, offset);
-            if (lane_id == 0) D_s[row] = d_val;
+            if (lane_id == 0) D_s[row] = d_val * do_s;
         }
     }
     __syncthreads();
@@ -5285,7 +5428,14 @@ __global__ void wmma_flash_attention_bwd_fp16qkv_kernel(
         /* Phase 2: P = exp(S - M) / L */
         for (int local_r = 0; local_r < 4; local_r++) {
             int row = warp_id * 4 + local_r;
-            if (row >= q_len) continue;
+            if (row >= q_len) {
+                /* Partial last Q tile: zero the padded rows so the P^T@dO and
+                 * dS^T@Q WMMAs never read stale (possibly Inf/NaN) smem. Phase 5
+                 * skips these rows, so they stay 0 as dS too. */
+                Ph_dSh[row * WMMA_BC + lane_id * 2]     = __float2half(0.0f);
+                Ph_dSh[row * WMMA_BC + lane_id * 2 + 1] = __float2half(0.0f);
+                continue;
+            }
             int global_q = q_start + row;
             float mi = m_s[row];
             float inv_l = (l_s[row] > 0.0f) ? (1.0f / l_s[row]) : 0.0f;
@@ -5331,7 +5481,7 @@ __global__ void wmma_flash_attention_bwd_fp16qkv_kernel(
         for (int i = tid; i < WMMA_BC * dk; i += 512) {
             int r = i / dk, d = i % dk;
             if (r < kv_len)
-                atomicAdd(&dV_bh[(kv_start + r) * dk + d], S_s[i]);
+                atomicAdd(&dV_bh[(kv_start + r) * dk + d], S_s[i] * do_inv_s);
         }
         __syncthreads();
 
@@ -5406,7 +5556,7 @@ __global__ void wmma_flash_attention_bwd_fp16qkv_kernel(
         for (int i = tid; i < WMMA_BC * dk; i += 512) {
             int r = i / dk, d = i % dk;
             if (r < kv_len)
-                atomicAdd(&dK_bh[(kv_start + r) * dk + d], S_s[i]);
+                atomicAdd(&dK_bh[(kv_start + r) * dk + d], S_s[i] * do_inv_s);
         }
         __syncthreads();
     }
@@ -5415,7 +5565,7 @@ __global__ void wmma_flash_attention_bwd_fp16qkv_kernel(
     for (int i = tid; i < WMMA_BR * dk; i += 512) {
         int r = i / dk, d = i % dk;
         if (r < q_len) {
-            dQ_bh[(q_start + r) * dk + d] = dQ_s[i] * scale;
+            dQ_bh[(q_start + r) * dk + d] = dQ_s[i] * (scale * do_inv_s);
         }
     }
 }
@@ -5962,7 +6112,7 @@ float cuda_fused_adamw_step_fp16mv(
     return sqrtf(norm_sq);
 }
 
-/* BF16 m/v variant of cuda_fused_adamw_step (roadmap N9).
+/* BF16 m/v variant of cuda_fused_adamw_step.
  * m_ptrs/v_ptrs point to __nv_bfloat16 arrays: same VRAM as the FP16 variant,
  * but with FP32's exponent range plus stochastic rounding, so v decays correctly.
  * `step` (1-based optimizer step) keys the SR hash. */
@@ -6396,9 +6546,11 @@ void cuda_ffn_backward_fp16cache_dev(
  * FFN Backward with FULL FP16-cached activations
  *
  * Like cuda_ffn_backward_fp16cache_dev but also accepts hidden_pre as FP16.
- * When hidden_pre_h is non-NULL:
- *   - Casts FP16→FP32 inline into d_hidden_pre_buf (temp space available before step 3)
- *   - Uses the restored FP32 for cuBLASLt DGELU AUX
+ * hidden_pre_h (FP16) is cast to FP32 into hidden_pre_aux_buf (BS*d_ff floats,
+ * caller-allocated) and that buffer is the cuBLASLt DGELU AUX input.
+ * The AUX buffer must NOT alias the matmul output d_hidden_pre_buf: cuBLASLt
+ * overwrites the output before the epilogue reads AUX, which turned GELU'
+ * into ~0.5 (FFN full-cache DGELU AUX alias bug, fixed 2026-12-17).
  * When hidden_h is non-NULL:
  *   - Skips FP32→FP16 cast of hidden for dW2 matmul (already FP16)
  *
@@ -6412,7 +6564,8 @@ void cuda_ffn_backward_fp16fullcache_dev(
     float* dW2, float* db2, float* dW1, float* db1,
     float* d_hidden_pre_buf, float* grad_x_buf,
     int BS, int D, int d_ff,
-    const void* x_2d_h_opt      /* nullable: FP16 x_2d from LN dual-output */
+    const void* x_2d_h_opt,     /* nullable: FP16 x_2d from LN dual-output */
+    float* hidden_pre_aux_buf   /* BS*d_ff FP32 scratch for the DGELU AUX; must not alias d_hidden_pre_buf */
 ) {
     ensure_cublas();
     ensure_cublaslt();
@@ -6443,11 +6596,12 @@ void cuda_ffn_backward_fp16fullcache_dev(
     /* 2. db2 += sum(grad_2d, axis=0) */
     cuda_sum_axis01_dev(grad_2d, db2, BS, D);
 
-    /* 2b. Restore hidden_pre: cast FP16→FP32 into d_hidden_pre_buf (temp space) */
+    /* 2b. Restore hidden_pre: cast FP16→FP32 into the separate AUX scratch buffer
+     * (never into d_hidden_pre_buf: that is the DGELU matmul output) */
     {
         int g = (dhp_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
         fp16_to_fp32_kernel<<<g, BLOCK_SIZE, 0, _stream>>>(
-            (const __half*)hidden_pre_h, d_hidden_pre_buf, dhp_size);
+            (const __half*)hidden_pre_h, hidden_pre_aux_buf, dhp_size);
     }
 
     /* 3. d_hidden_pre = (grad_2d @ W2^T) * GELU'(hidden_pre) — uses restored FP32 */
@@ -6462,8 +6616,8 @@ void cuda_ffn_backward_fp16fullcache_dev(
         CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(matmulDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)));
         cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_DGELU;
         CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(matmulDesc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
-        /* Point AUX to restored FP32 hidden_pre in d_hidden_pre_buf */
-        const float* aux_ptr = d_hidden_pre_buf;
+        /* Point AUX to the restored FP32 hidden_pre (separate from output C/D) */
+        const float* aux_ptr = hidden_pre_aux_buf;
         CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(matmulDesc, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER, &aux_ptr, sizeof(aux_ptr)));
         int64_t aux_ld = (int64_t)d_ff;
         CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(matmulDesc, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, &aux_ld, sizeof(aux_ld)));
@@ -7209,6 +7363,10 @@ void cuda_attention_backward_fp16cache_dev(
 }
 
 } /* extern "C" — device-pointer API */
+
+/* Capability marker: this library has the WMMA flash-attention forward masked-tile fix
+ * (bug1). The trainer's --packing gate looks the symbol up with dlsym; it is never called. */
+extern "C" int tensor_ops_cap_wmma_fwd_masked_tile(void) { return 1; }
 
 /* ================================================================
  * Test harness — build with: nvcc -DTEST_MAIN -O3 -o cuda_test tensor_ops_cuda.cu -lcublas

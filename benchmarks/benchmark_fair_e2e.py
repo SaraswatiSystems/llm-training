@@ -32,9 +32,9 @@ PyTorch backends:
              extract python3.12-dev locally and set CPATH=<x>/usr/include/python3.12:<x>/usr/include
 
 Usage:
-  venv/bin/python3 benchmarks/benchmark_fair_e2e.py                     # default sweep
-  venv/bin/python3 benchmarks/benchmark_fair_e2e.py --configs small:4:256 --backends ours,pt_amp --reps 2
-  venv/bin/python3 benchmarks/benchmark_fair_e2e.py --worker ours small 4 256   # one measurement
+  python3 benchmarks/benchmark_fair_e2e.py                     # default sweep
+  python3 benchmarks/benchmark_fair_e2e.py --configs small:4:256 --backends ours,pt_amp --reps 2
+  python3 benchmarks/benchmark_fair_e2e.py --worker ours small 4 256   # one measurement
 """
 import argparse
 import json

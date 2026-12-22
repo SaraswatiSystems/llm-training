@@ -24,7 +24,127 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from gpu_array import GpuArray, GpuArrayFP16, GpuArrayBF16
 
 
-def save_checkpoint(model, path, config=None, step=None, optimizer=None):
+# Temp files of an in-progress save: "<dir>/.tmp-ckpt.<pid>.<final name>".
+# Hidden (leading dot) so `step_*.npz` / `*.npz` globs and `ls` never pick one
+# up as a checkpoint; still ends in ".npz" so zip/npz helpers accept the name.
+CKPT_TMP_PREFIX = ".tmp-ckpt."
+
+
+def checkpoint_final_path(path):
+    """The file name np.savez(path) would have written: '.npz' appended if absent."""
+    path = os.fspath(path)
+    return path if path.endswith('.npz') else path + '.npz'
+
+
+def checkpoint_tmp_path(path, pid=None):
+    """Temp file used while writing checkpoint `path`: same directory (so that
+    os.replace is a rename on one filesystem), hidden, tagged with the writer's pid."""
+    final = checkpoint_final_path(path)
+    d, base = os.path.split(final)
+    return os.path.join(d, f"{CKPT_TMP_PREFIX}{os.getpid() if pid is None else pid}.{base}")
+
+
+def is_checkpoint_tmp(path):
+    """True for the temp file of an unfinished save (never a loadable checkpoint)."""
+    return os.path.basename(os.fspath(path)).startswith(CKPT_TMP_PREFIX)
+
+
+def _fsync_path(path, directory=False):
+    fd = os.open(path, os.O_RDONLY | (os.O_DIRECTORY if directory else 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_write_npz(path, arrays, post_write=None):
+    """Write `arrays` as an .npz so that the final name only ever holds a complete
+    file: np.savez into a temp file in the same directory, optional
+    `post_write(tmp_path)` (e.g. append one more zip member), fsync, os.replace
+    onto the final name, fsync the directory.
+
+    A crash or kill at any point leaves the final name either absent or holding
+    the complete previous or the complete new checkpoint. On an exception the temp
+    file is removed and the exception re-raised; after SIGKILL / power loss the
+    temp file stays behind (see clean_stale_checkpoint_tmp).
+
+    Disk: while saving, the directory holds the old file AND the temp copy
+    (GPT-2 Large: 8.6 GB extra, transiently). Returns the final path.
+    """
+    final = checkpoint_final_path(path)
+    d = os.path.dirname(final) or '.'
+    os.makedirs(d, exist_ok=True)
+    tmp = checkpoint_tmp_path(final)
+    try:
+        # A file object, not a name: np.savez appends '.npz' to names only.
+        with open(tmp, 'wb') as f:
+            np.savez(f, **arrays)
+            f.flush()
+            os.fsync(f.fileno())
+        if post_write is not None:
+            post_write(tmp)
+            _fsync_path(tmp)
+        os.replace(tmp, final)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+    try:
+        _fsync_path(d, directory=True)   # make the rename itself durable
+    except OSError as e:
+        # The checkpoint is complete under its final name; only the durability of
+        # the rename across a power loss is not confirmed (e.g. a filesystem
+        # without directory fsync). Not a reason to fail the save.
+        print(f"  [Checkpoint] WARNING: directory fsync of {d} failed: {e!r}")
+    return final
+
+
+def clean_stale_checkpoint_tmp(checkpoint_dir):
+    """Deal with temp files left by a save that was killed. Returns log lines.
+
+    A temp file whose writer pid is gone is deleted. One whose pid is alive (and
+    is not this process) may belong to a run that is saving right now, so it is
+    left alone and reported. Temp files are never loadable checkpoints.
+    """
+    msgs = []
+    try:
+        names = sorted(os.listdir(checkpoint_dir))
+    except (FileNotFoundError, NotADirectoryError):
+        return msgs
+    for name in names:
+        if not name.startswith(CKPT_TMP_PREFIX):
+            continue
+        full = os.path.join(checkpoint_dir, name)
+        if not os.path.isfile(full):
+            continue
+        pid_s = name[len(CKPT_TMP_PREFIX):].split('.', 1)[0]
+        pid = int(pid_s) if pid_s.isdigit() else None
+        alive = False
+        if pid is not None and pid != os.getpid():
+            try:
+                os.kill(pid, 0)
+                alive = True
+            except ProcessLookupError:
+                alive = False
+            except PermissionError:
+                alive = True
+        size_mb = os.path.getsize(full) / 1e6
+        if alive:
+            msgs.append(f"  [Checkpoint] WARNING: temp file {full} ({size_mb:.1f} MB) belongs to "
+                        f"live pid {pid} (another run saving into this directory?); left alone")
+            continue
+        try:
+            os.remove(full)
+            msgs.append(f"  [Checkpoint] Removed stale temp file {full} ({size_mb:.1f} MB) left by "
+                        f"an interrupted save (pid {pid_s}, not running); it was never a checkpoint")
+        except OSError as e:
+            msgs.append(f"  [Checkpoint] WARNING: could not remove stale temp file {full}: {e!r}")
+    return msgs
+
+
+def save_checkpoint(model, path, config=None, step=None, optimizer=None, post_write=None):
     """
     Save model weights (and optionally optimizer state) to binary .npz file.
 
@@ -34,6 +154,11 @@ def save_checkpoint(model, path, config=None, step=None, optimizer=None):
         config:    Optional model config dict
         step:      Optional training step number
         optimizer: Optional AdamWGpu optimizer (saves momentum buffers)
+        post_write: Optional callable(tmp_path), run on the complete temp file
+                   before it is renamed onto `path` (the trainer appends its
+                   best_val_loss member there).
+
+    Atomic (see atomic_write_npz): `path` is never left half-written.
     """
     arrays = {}
 
@@ -58,8 +183,7 @@ def save_checkpoint(model, path, config=None, step=None, optimizer=None):
         for i, v in enumerate(optimizer.v):
             arrays[f'optimizer_v_{i}'] = v.to_numpy(np.float32)
 
-    os.makedirs(os.path.dirname(path) if os.path.dirname(path) else '.', exist_ok=True)
-    np.savez(path, **arrays)
+    atomic_write_npz(path, arrays, post_write=post_write)
     return path
 
 
@@ -78,6 +202,9 @@ def load_checkpoint(model, path, optimizer=None):
     # Handle both .npz and without extension
     if not path.endswith('.npz'):
         path = path + '.npz'
+    if is_checkpoint_tmp(path):
+        raise ValueError(f"{path} is the temp file of an interrupted checkpoint save, "
+                         f"not a checkpoint")
 
     data = np.load(path, allow_pickle=False)
 
