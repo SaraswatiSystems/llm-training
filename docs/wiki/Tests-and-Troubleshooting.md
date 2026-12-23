@@ -48,7 +48,7 @@ The lesson for your own code: call `gpu.sync()` once per step, and trust a run o
 | `ValueError: Tokenizer not found at ...` | Streaming mode needs `tokenizer.json` in `--checkpoint_dir`. Run a text-folder run first |
 | `ValueError: Weight count mismatch` or `Shape mismatch` | The checkpoint was made with other model options. Pass the same `--d_model`, `--n_heads`, `--n_layers`, `--max_seq_len` |
 | Tokenizer training takes many minutes | `tokenizer/bpe_fast.so` is missing. Run `make` |
-| Loss becomes `nan` or jumps on Medium or Large | Use `--learning_rate 1e-4 --grad_skip 10.0`, and make sure nothing else is using the GPU |
+| Loss becomes `nan` or jumps on Medium or Large | Check that you are not on 1.0.0. Use `--learning_rate 1e-4 --warmup_steps 500 --grad_skip 10.0` for Medium and `--learning_rate 6e-5 --warmup_steps 500` for Large, and make sure nothing else is using the GPU |
 | The learning rate after `--resume` is not what you expect | `--max_iters` must be the total for the whole run, not the number of extra steps |
 | No `[Eval]` lines in streaming mode | The token file is too small to leave validation batches |
 | Another process sees the VRAM as full during training | Expected. Freed buffers go back to the trainer's pool, not to the driver |
@@ -57,8 +57,8 @@ The lesson for your own code: call `gpu.sync()` once per step, and trust a run o
 ## Diagnosing a run that diverges
 
 1. Look at the `Grad` column. A norm that climbs from about 1 to 10 or more over a few hundred steps comes before the loss jump.
-2. Lower the learning rate. For Medium and Large use 1e-4.
-3. Add `--grad_skip 10.0`, with enough `--warmup_steps` (500 for Medium and Large).
+2. Lower the learning rate. Use 1e-4 for Medium and 6e-5 for Large.
+3. Add `--grad_skip`, with enough `--warmup_steps` (500 for Medium and Large).
 4. Check that no other job is using the GPU.
 5. If you changed the model, run `tests/test_train_smoke.py` and check your new gradients against NumPy.
 

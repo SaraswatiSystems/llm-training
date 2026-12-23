@@ -50,7 +50,7 @@ The options combine. On a 24 GB card:
 | Medium | 16 | 28 with `--recompute` |
 | Large | 8 | 14 with `--fp16_cache`; 16 with `--fp16_cache --recompute` |
 
-`--bf16_mv` has been verified on Small and Medium only. It has not been measured on Large.
+`--bf16_mv` matched FP32 over 300 steps on Small, Medium and Large, and saves 2.9 GB on Large. It has had no long run since the 1.0.1 gradient fixes, and the released models did not use it.
 
 ## Precision
 

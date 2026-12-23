@@ -1,5 +1,5 @@
 """
-Training smoke test — the parity gate used by benchmark-verifier.
+Training smoke test — the parity gate for performance changes.
 
 Runs 20 optimizer steps of a tiny GPT on synthetic data with the production defaults
 (FP16 matmul, FP16 activations, WMMA attention) and asserts the loss falls by a
@@ -32,7 +32,7 @@ def main():
     rng = np.random.default_rng(0)
     model = GPTGpu(V, D, H, L, 4 * D, S, dropout=0.0)
     opt = FusedAdamWGpu(model.parameters(), lr=3e-3, weight_decay=0.0, max_norm=1.0,
-                        fp16_weights=model.fp16_weight_map(), fp16_mv=False)  # FP16 m/v diverges (N9)
+                        fp16_weights=model.fp16_weight_map(), fp16_mv=False)  # FP16 m/v diverges
 
     # A fixed, highly learnable synthetic sequence: token[i+1] = (token[i] * 7 + 3) % V
     base = (rng.integers(0, V, size=B) [:, None] * 1)

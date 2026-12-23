@@ -42,11 +42,13 @@ from data.dataset import create_dataloaders
 from tokenizer import BPETokenizer
 
 
-def compute_loss_and_grad_gpu(logits_gpu, targets):
+def compute_loss_and_grad_gpu(logits_gpu, targets, n_valid=None):
     """Compute cross-entropy loss on GPU. Returns (loss_scalar, grad_logits_gpu).
 
     targets: flat array.array('i') or list[int] (training path, no numpy),
              or numpy array (generation/eval backward compat).
+    n_valid: number of targets >= 0 when some are -1 (ignored, --pack_docs);
+             None = no ignored targets.
     """
     B, S, V = logits_gpu.shape
     logits_2d = logits_gpu.reshape(B * S, V)
@@ -56,7 +58,7 @@ def compute_loss_and_grad_gpu(logits_gpu, targets):
     else:
         targets_gpu = GpuArray.from_flat_int32(targets)
 
-    loss, grad_2d = gpu.cross_entropy(logits_2d, targets_gpu)
+    loss, grad_2d = gpu.cross_entropy(logits_2d, targets_gpu, n_valid=n_valid)
     targets_gpu.free()
     grad = grad_2d.reshape(B, S, V)
     return loss, grad
@@ -221,6 +223,26 @@ def guarded_optimizer_step(optimizer, step, grad_skip, warmup_steps):
     if math.isfinite(grad_norm):
         return grad_norm, False, False
     return grad_norm, True, True
+
+
+def scale_accumulated_grads(optimizer, accum_steps):
+    """--accum_steps N > 1: turn the summed micro-batch gradients into their
+    mean, once per update, before the norm / skip check / clip / step.
+
+    The 1/N used to be applied to grad_logits before each backward. The
+    LM-head's pow2 cast scale is divided out again at the head's dX, so the
+    whole block backward then ran its FP16 casts on a gradient N times
+    smaller and its tail flushed to zero (Large S=1024 4 x B=2: about 7.6%
+    gradient error vs 1.8% at accum 1).
+    Now every micro-batch backward is exactly an accum-1 backward and the 1/N
+    is applied here, in FP32, to the buffers the optimizer reads
+    (optimizer.param_groups: the list its gradient pointers were built from,
+    so each parameter gradient -- embeddings incl. the tied LM-head weight,
+    blocks, final norm, LM-head bias -- is scaled exactly once).
+    Never called with accum_steps == 1."""
+    inv = 1.0 / accum_steps
+    for _p, g in optimizer.param_groups:
+        gpu.scale(g, inv)
 
 
 def should_save_periodic(step, save_interval):
@@ -422,6 +444,22 @@ def main():
                              "(DocPackedStreamingDataLoader: EOS kept, several documents per "
                              "sequence, per-document attention via doc_ids). Validation stays "
                              "unpacked. Off by default; without it data loading is unchanged.")
+    parser.add_argument("--carry_grad_scale", action="store_true",
+                        help="Keep the power-of-two gradient scale through the whole FP16 backward and divide "
+                             "it out in the optimizer. Removes FP16 gradient underflow in the blocks (Large "
+                             "S=1024 B=4: gradient error 4.3%% -> 0.1%%) at about 0.6-1.0%% step time. Off by "
+                             "default (2026-12-23) until Medium/Large runs have been compared with it.")
+    parser.add_argument("--head_only_grad_scale", action="store_true",
+                        help="The default gradient path, named explicitly: the scale is divided out at the "
+                             "LM head. Cannot be combined with --carry_grad_scale.")
+    parser.add_argument("--data_skip_tokens", type=int, default=0,
+                        help="Start the --token_file TRAINING stream this many tokens into the "
+                             "training split (e.g. on --resume, to continue on tokens the earlier "
+                             "run did not read). Rounded DOWN to the loader's 500,000-token chunk; "
+                             "the effective value is printed. Validation is unaffected; after the "
+                             "end of the split the stream wraps to its start. Unpacked loader "
+                             "only (refused with --pack_docs or an EOS-separated token file). "
+                             "Default 0 = unchanged.")
     parser.add_argument("--seed", type=int, default=None,
                         help="Seed python/numpy RNGs (weight init + loader shuffle) so two runs "
                              "see identical data order. Needed to compare optimizer variants.")
@@ -436,6 +474,19 @@ def main():
 
     if args.pack_docs and not args.token_file:
         print("ERROR: --pack_docs needs --token_file.")
+        sys.exit(2)
+
+    if args.carry_grad_scale and args.head_only_grad_scale:
+        print("ERROR: --carry_grad_scale and --head_only_grad_scale are mutually exclusive.")
+        sys.exit(2)
+    if args.data_skip_tokens < 0:
+        print(f"ERROR: --data_skip_tokens {args.data_skip_tokens} is negative.")
+        sys.exit(2)
+    if args.data_skip_tokens and not args.token_file:
+        print("ERROR: --data_skip_tokens needs --token_file.")
+        sys.exit(2)
+    if args.data_skip_tokens and args.pack_docs:
+        print("ERROR: --data_skip_tokens is not supported with --pack_docs.")
         sys.exit(2)
 
     # Input checks, before the checkpoint directory is touched or any data is loaded.
@@ -487,6 +538,8 @@ def main():
 
     # --- Load data ---
     use_packing = False
+    data_skip_chunk = 0
+    first_pass_loader = None    # --data_skip_tokens: loader for the first pass only
     if args.token_file:
         # Streaming mode for large datasets
         # Check if token file has EOS separators (supports packing)
@@ -510,12 +563,17 @@ def main():
             from data.streaming_dataset import create_doc_packed_streaming_dataloaders
             train_loader, val_loader = create_doc_packed_streaming_dataloaders(
                 args.token_file, seq_len=args.max_seq_len,
-                batch_size=args.batch_size, chunk_size=500_000, seed=args.seed
+                batch_size=args.batch_size, chunk_size=500_000, seed=args.seed,
+                model_inputs=True
             )
             use_packing = True
             print("  Sequence packing: ENABLED by --pack_docs (document packing, EOS kept; "
                   "validation unpacked)")
         elif use_packing:
+            if args.data_skip_tokens:
+                print("ERROR: --data_skip_tokens is not supported with sequence packing "
+                      "(this token file has EOS separators).")
+                sys.exit(2)
             train_loader, val_loader = create_packed_streaming_dataloaders(
                 args.token_file, seq_len=args.max_seq_len,
                 batch_size=args.batch_size, chunk_size=500_000
@@ -527,7 +585,24 @@ def main():
                 batch_size=args.batch_size, chunk_size=500_000
             )
             print(f"  Sequence packing: disabled (no EOS separators)")
+            if args.data_skip_tokens:
+                from data.streaming_dataset import resolve_data_skip
+                try:
+                    data_skip_chunk, _skip_eff, _skip_batches = resolve_data_skip(
+                        train_loader, args.data_skip_tokens)
+                except ValueError as _e:
+                    print(f"ERROR: {_e}")
+                    sys.exit(2)
+                print(f"  Data skip: --data_skip_tokens {args.data_skip_tokens} -> training stream "
+                      f"starts at chunk {data_skip_chunk}, token {_skip_eff} of the training split "
+                      f"(rounded down to the {train_loader.dataset.chunk_size}-token chunk; "
+                      f"{_skip_batches} batches skipped; wraps to chunk 0 at the end of the split)")
         print(f"  Train batches: ~{len(train_loader)}")
+        if data_skip_chunk:
+            # "Train batches" above is a full pass; the first pass is shorter by the skip.
+            from data.streaming_dataset import skipped_stream_loader
+            first_pass_loader = skipped_stream_loader(train_loader, data_skip_chunk)
+            print(f"  First pass:    ~{len(first_pass_loader)} batches (after the data skip)")
         print(f"  Val batches:   ~{len(val_loader)}")
     else:
         # In-memory mode
@@ -611,6 +686,8 @@ def main():
     set_fp16_matmul(True)        # FP16 tensor-core matmuls
     gpt_gpu_mod.USE_CUBLAS_ATTENTION = False  # WMMA flash attention (tensor cores + SRAM-resident)
     gpt_gpu_mod.USE_FP16_ACTIVATIONS = True  # FP16 LN output → skip cast in matmul
+    # Keep the pow2 gradient scale through the whole FP16 backward (see GPTGpu.carry_loss_scale).
+    model.carry_loss_scale = bool(args.carry_grad_scale)
     if args.fp16_cache:
         gpt_gpu_mod.FP16_CACHE = True  # Cache activations in FP16 (halves activation VRAM)
     #gpu.enable_autotune()        # cuBLASLt algorithm autotuning (bench top algos per shape)
@@ -668,6 +745,9 @@ def main():
     start_time = time.time()
     best_val_loss = float("inf")
     train_iter_fn = iter(train_loader)
+    if first_pass_loader is not None:
+        # First pass starts data_skip_chunk chunks in; the wrap-around below uses train_loader.
+        train_iter_fn = iter(first_pass_loader)
     tokens_processed = 0
     recent_losses = []
 
@@ -694,10 +774,9 @@ def main():
     skip_guard = GradSkipGuard(abort_after=args.grad_skip_abort)
 
     accum_steps = args.accum_steps
-    grad_scale = 1.0 / accum_steps if accum_steps > 1 else 1.0
-    # grad_logits is multiplied by grad_scale below; the LM-head backward's
-    # FP16 cast scale has to include it (model/gpt_gpu.py _lm_head_grad_scale).
-    model.grad_accum_steps = accum_steps
+    # grad_logits is NOT scaled by 1/accum_steps (see scale_accumulated_grads),
+    # so the LM-head FP16 cast scale must not include it either:
+    # model.grad_accum_steps stays at its default of 1.
     if accum_steps > 1:
         eff_batch = args.batch_size * accum_steps
         print(f"  Gradient accumulation: {accum_steps} micro-batches, effective batch = {eff_batch}")
@@ -719,6 +798,12 @@ def main():
                 train_iter_fn = iter(train_loader)
                 batch = next(train_iter_fn)
 
+            pos_ids_batch = None
+            n_valid = None
+            if len(batch) == 5:
+                # --pack_docs: targets hold -1 across document boundaries
+                pos_ids_batch, n_valid = batch[3], batch[4]
+                batch = batch[:3]
             if len(batch) == 3:
                 input_ids, target_ids, doc_ids_batch = batch
             else:
@@ -748,32 +833,42 @@ def main():
                 for row in doc_ids_batch:
                     flat_doc_ids.extend(row)
                 doc_ids_gpu = GpuArray.from_flat_int32(flat_doc_ids)
+            pos_ids_gpu = None
+            if pos_ids_batch is not None:
+                flat_pos_ids = _arr.array('i')
+                for row in pos_ids_batch:
+                    flat_pos_ids.extend(row)
+                pos_ids_gpu = GpuArray.from_flat_int32(flat_pos_ids)
 
             batch_tokens = B * S
             tokens_processed += batch_tokens
 
             # Forward pass (all on GPU, no numpy)
             logits = model.forward(flat_input, training=True, B=B, S=S,
-                                    doc_ids=doc_ids_gpu)
+                                    doc_ids=doc_ids_gpu, pos_ids=pos_ids_gpu)
 
             # Loss (GPU) — only loss scalar comes back to CPU
-            loss, grad_logits = compute_loss_and_grad_gpu(logits, flat_target)
+            loss, grad_logits = compute_loss_and_grad_gpu(logits, flat_target, n_valid)
             # logits/grad are reshape views — free the root allocation
             (logits._parent or logits).free()
             step_loss += loss
 
-            # Scale gradients for accumulation (average over micro-batches)
-            if accum_steps > 1:
-                gpu.scale(grad_logits, grad_scale)
-
             # Backward pass (all on GPU) — gradients accumulate via _acc ops
             model.backward(grad_logits)
+            # The gradients carry model.loss_scale (FP16 backward underflow guard);
+            # the optimizer divides it out inside its step kernel.
+            optimizer.grad_unscale = 1.0 / model.loss_scale
             (grad_logits._parent or grad_logits).free()
             if doc_ids_gpu is not None:
                 doc_ids_gpu.free()
+            if pos_ids_gpu is not None:
+                pos_ids_gpu.free()
 
         # Average loss across micro-batches
         loss = step_loss / accum_steps
+        if accum_steps > 1:
+            # Sum of micro-batch gradients -> mean (FP32), before norm/skip/step
+            scale_accumulated_grads(optimizer, accum_steps)
         recent_losses.append(loss)
         if len(recent_losses) > 20:
             recent_losses.pop(0)

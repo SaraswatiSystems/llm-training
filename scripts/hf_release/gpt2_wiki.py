@@ -18,6 +18,10 @@ WikiBPETokenizer below. A release may also hold `tokenizer.json`, the same token
 exported for the Hugging Face `tokenizers` library (export_hf_tokenizer.py).
 Context length is `n_positions` in config.json.
 
+Licence: copyright Saraswati Systems LLP; dual-licensed under the PolyForm Small
+Business License 1.0.0 and the PolyForm Noncommercial License 1.0.0. See LICENSE.md,
+LICENSE-NONCOMMERCIAL.md and NOTICE next to this file (or at the repository root).
+
   python gpt2_wiki.py <release_dir> "The city of Paris is"
 """
 

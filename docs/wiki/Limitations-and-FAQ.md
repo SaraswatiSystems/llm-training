@@ -8,9 +8,9 @@
 - Learning how training works, by reading and changing a complete trainer: every forward pass, backward pass and kernel is in the repository.
 - Experiments on the training step itself: precision, memory, kernel fusion, the optimizer.
 
-Release 1.0.0 is the training stack only. Check the limits below against your needs before you plan a long run.
+Release 1.1.0 is the training stack only. Check the limits below against your needs before you plan a long run.
 
-## Known limitations in 1.0.0
+## Known limitations in 1.1.0
 
 | Area | Limitation |
 |---|---|
@@ -21,7 +21,10 @@ Release 1.0.0 is the training stack only. Check the limits below against your ne
 | Packaging | Not a pip package. Run the scripts from the repository root after building the kernels |
 | Dropout | Embeddings and feed-forward blocks only. No attention dropout |
 | Reproducibility | Runs are not bit-reproducible, even with `--seed`. `--seed` fixes the weight initialization and the data order |
-| `--bf16_mv` | Verified on Small and Medium. Not measured on Large |
+| Results | Every published result is from one seed. Training results from before the 1.0.1 gradient fixes used wrong gradients and should not be used |
+| Gradient precision | On the default path FP16 gradient error grows with the tokens in one backward pass (on Large about 1.8% at 2,048 tokens, 4.3% at 4,096). `--carry_grad_scale` removes it (0.11%) at 0.6-1.0% step time. Gradient accumulation is fixed in 1.1.0: keep the micro-batch near 2,048 tokens, or add `--carry_grad_scale` |
+| Document packing | `--pack_docs` is incomplete and no model has been trained with it. Do not use it for real runs |
+| `--bf16_mv` | Matched FP32 over 300 steps on Small, Medium and Large. No long run since the gradient fixes; the released models did not use it |
 | `--fp16_mv` | Can diverge. Kept only to reproduce that result |
 | Global switches | The precision and attention switches are module-level variables, so two differently configured models cannot share one process |
 | Generation | A simple sampler that reruns the whole context for each token. There is no top-k or top-p, and no fast inference path |
@@ -31,7 +34,7 @@ Release 1.0.0 is the training stack only. Check the limits below against your ne
 
 Not included in this release: the serving stack, the Mixture-of-Experts model and the Triton matmul experiment from the earlier development tree.
 
-The authoritative list is in the [CHANGELOG](https://github.com/SaraswatiSystems/llm-training/blob/main/CHANGELOG.md).
+The full list is in [KNOWN_ISSUES.md](https://github.com/SaraswatiSystems/llm-training/blob/main/KNOWN_ISSUES.md); the changes per version are in the [CHANGELOG](https://github.com/SaraswatiSystems/llm-training/blob/main/CHANGELOG.md).
 
 ## Frequently asked questions
 
@@ -48,7 +51,7 @@ You are out of VRAM. Lower `--batch_size`, add `--recompute`, or for Large add `
 About two minutes on WikiText-2 is normal. Many minutes means `tokenizer/bpe_fast.so` is missing: run `make`.
 
 **The loss becomes `nan` or jumps on Medium or Large.**
-Use `--learning_rate 1e-4 --grad_skip 10.0 --warmup_steps 500`, and make sure nothing else is using the GPU.
+First check that you are not on 1.0.0: version 1.0.0 has gradient bugs that stalled Large runs. Then use the recipe for your model size from the [Training Guide](Training-Guide.md#recipes) (Medium: `--learning_rate 1e-4 --warmup_steps 500 --grad_skip 10.0`; Large: `--learning_rate 6e-5 --warmup_steps 500`), and make sure nothing else is using the GPU.
 
 **The generated text is nonsense.**
 The model is undertrained. A few hundred steps give frequent words in random order. Judge progress by the validation loss.
@@ -78,7 +81,13 @@ Pass `--vocab_size` on the first run in a new `--checkpoint_dir`. An existing `t
 `--max_iters` is the total for the whole run. The schedule is computed from it, not from the resume point.
 
 **Can I load the weights into another framework?**
-The checkpoint is a plain `.npz` file of FP32 arrays in `model.parameters()` order, so you can read it with NumPy. There is no converter in this release; you would map the arrays yourself.
+The checkpoint is a plain `.npz` file of FP32 arrays in `model.parameters()` order, so you can read it with NumPy. Since 1.0.1, `scripts/hf_release/convert_gpt2.py` converts a checkpoint to `safetensors` in the layout of the Hugging Face GPT-2 model.
+
+**Are there trained models?**
+Yes, three, trained on English Wikipedia with this code at context 1024: [Small, Medium and Large](https://huggingface.co/saraswatisystems). They use this project's 8,192-token vocabulary, so their losses are not comparable with the original GPT-2.
+
+**A new run refuses to start: the checkpoint directory is not empty.**
+Since 1.0.1 a fresh run exits when its `--checkpoint_dir` already holds `best.npz`, `final.npz` or a `step_<N>.npz`, so it cannot overwrite an earlier run. Use a new directory, `--resume`, or `--overwrite_checkpoints`.
 
 **Can I use this at work?**
 Read the licence section of the [README](https://github.com/SaraswatiSystems/llm-training/blob/main/README.md#license). Noncommercial use and small businesses are covered for free; larger companies need a commercial licence.

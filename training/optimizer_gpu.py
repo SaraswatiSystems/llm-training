@@ -77,6 +77,8 @@ class FusedAdamWGpu:
         self.weight_decay = weight_decay
         self.max_norm = max_norm
         self.t = 0
+        # Multiplier that turns the stored gradients into true gradients (see step()).
+        self.grad_unscale = 1.0
         if fp16_mv and bf16_mv:
             raise ValueError("fp16_mv and bf16_mv are mutually exclusive")
         self._fp16_mv = fp16_mv
@@ -170,7 +172,8 @@ class FusedAdamWGpu:
         _lib.cuda_pipeline_norm_accumulate(
             self._d_grad_ptrs, self._d_offsets,
             self._n_params, self._total_elems)
-        return float(_lib.cuda_pipeline_norm_read())
+        # grad_unscale: the buffers hold gradient / grad_unscale (see step()).
+        return float(_lib.cuda_pipeline_norm_read()) * self.grad_unscale
 
     def zero_grads(self):
         """Zero all gradient buffers without updating parameters or optimizer state."""
@@ -182,7 +185,15 @@ class FusedAdamWGpu:
 
         Uses GPU-resident grad norm — no D2H stall between kernels.
         Returns the total gradient norm (before clipping).
+
+        grad_unscale (default 1.0): when the model leaves its gradients
+        multiplied by a power of two s (GPTGpu.carry_loss_scale), the caller
+        sets grad_unscale = 1/s. The kernel multiplies each gradient by it
+        before the clip, m and v, so the norm returned here, max_norm and the
+        optimizer state are all in true gradient units. 1.0 is bit-identical
+        to the step without it.
         """
+        _lib.cuda_set_grad_prescale(float(self.grad_unscale))
         self.t += 1
         bc1 = 1.0 - self.beta1 ** self.t
         bc2 = 1.0 - self.beta2 ** self.t

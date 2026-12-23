@@ -8,6 +8,7 @@
     - { title: Checkpoints and Generation, url: /wiki/Checkpoints-and-Generation.html }
     - { title: Model Architecture, url: /wiki/Model-Architecture.html }
     - { title: Memory and Precision, url: /wiki/Memory-and-Precision.html }
+    - { title: Six FP16 Gradient Bugs, url: /wiki/Gradient-Bugs.html }
     - { title: Python API, url: /wiki/Python-API.html }
     - { title: Performance, url: /wiki/Performance.html }
     - { title: Tests and Troubleshooting, url: /wiki/Tests-and-Troubleshooting.html }

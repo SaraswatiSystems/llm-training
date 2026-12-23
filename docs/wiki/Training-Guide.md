@@ -13,19 +13,19 @@ python training/train_gpt2_gpu.py [options]
 ```bash
 # GPT-2 Small (91.6M)
 python training/train_gpt2_gpu.py --d_model 768 --n_heads 12 --n_layers 12 \
-    --batch_size 32 --learning_rate 3e-4
+    --batch_size 32 --learning_rate 1.5e-4
 
 # GPT-2 Medium (311M)
 python training/train_gpt2_gpu.py --d_model 1024 --n_heads 16 --n_layers 24 \
     --batch_size 8 --learning_rate 1e-4 --warmup_steps 500 --grad_skip 10.0
 
-# GPT-2 Large (719M); --fp16_cache is needed to fit B=14 in 24 GB
+# GPT-2 Large (719M)
 python training/train_gpt2_gpu.py --d_model 1280 --n_heads 20 --n_layers 36 \
-    --batch_size 14 --learning_rate 1e-4 --warmup_steps 500 --grad_skip 10.0 \
+    --batch_size 8 --learning_rate 6e-5 --warmup_steps 500 --grad_skip 100 \
     --fp16_cache
 ```
 
-Add `--max_iters` to set the length of the run; the default is only 500 steps. For Medium and Large keep the learning rate at 1e-4 and `--grad_skip 10.0`. A learning rate of 3e-4 diverges on them.
+Add `--max_iters` to set the length of the run; the default is only 500 steps. These are the recipes the released models were trained with, at context 256 (the 1024-context models used batch 16, 4 and 2). Each was run once, with one seed. On Large, a learning rate of 1e-4 stalled twice; use 6e-5. For Small, 1.5e-4 gave a lower loss than the default 3e-4.
 
 A model small enough to train in seconds, useful for experiments and for the labs:
 
@@ -78,7 +78,7 @@ ERROR: d_model / n_heads must be exactly 64 (got 256 / 8). For example: --d_mode
 |---|---|
 | `--recompute` | Recompute feed-forward activations in backward. Less VRAM, about 15-20% slower |
 | `--fp16_cache` | Store cached activations as FP16. Use it for Large |
-| `--bf16_mv` | Store the Adam moments as BF16. Frees 4 bytes per parameter. Verified on Small and Medium only |
+| `--bf16_mv` | Store the Adam moments as BF16. Frees 4 bytes per parameter. Matched FP32 over 300 steps on Small, Medium and Large; no long run since the gradient fixes |
 
 `--fp16_mv` also exists, only to reproduce a negative result: it can make training diverge. Do not use it. See [Memory and Precision](Memory-and-Precision.md).
 
@@ -136,15 +136,20 @@ python training/train_gpt2_gpu.py --max_iters 1000 --resume checkpoints/gpt2_gpu
 
 ## Stability
 
-Three things keep Medium and Large stable:
+Four things keep Medium and Large stable:
 
-- **Learning rate 1e-4.** 3e-4 is fine for Small and too high for the larger models.
-- **`--grad_skip 10.0`.** A bad batch can produce a huge gradient. Clipping would still apply it, in a smaller size, and it would still enter Adam's running averages. Skipping drops that step completely: the gradients are zeroed and nothing is updated.
+- **Version 1.0.1 or later.** Version 1.0.0 computed wrong gradients in four places, and a Large run stalled at about 25,500 steps because of it.
+- **A low learning rate and a long warm-up.** 1e-4 for Medium, 6e-5 for Large, with `--warmup_steps 500`. The default 3e-4 is too high for the larger models.
+- **`--grad_skip`.** A bad batch can produce a huge gradient. Clipping would still apply it, in a smaller size, and it would still enter Adam's running averages. Skipping drops that step completely: the gradients are zeroed and nothing is updated.
 - **A quiet GPU.** Do not run a second GPU job while training. VRAM pressure has caused divergence.
 
 ## Gradient accumulation
 
 `--accum_steps K` runs K micro-batches before each optimizer step, so the effective batch is `batch_size × K` at the memory cost of `batch_size`. Use it when the batch you want does not fit.
+
+Since 1.1.0 the accumulated gradient is as accurate as one micro-batch (1.0.1 lost precision here: about 7.6% gradient error at 8,192 tokens per update on Large, now 1.8%). On the default path keep each micro-batch near 2,048 tokens, or add `--carry_grad_scale`, which removes the FP16 underflow in the blocks at 0.6-1.0% step time.
+
+To continue a finished run through unseen text, resume it with a larger `--max_iters` and `--data_skip_tokens N`, where N is the number of training tokens already consumed. Without it the stream starts again at the beginning of the token file.
 
 ## Finding a learning rate
 

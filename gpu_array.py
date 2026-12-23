@@ -130,13 +130,13 @@ _lib.cuda_layer_norm_backward_residual_dev.argtypes = [
 _lib.cuda_cross_entropy_forward_dev.restype = ctypes.c_float
 _lib.cuda_cross_entropy_forward_dev.argtypes = [
     _c_void_p, _c_void_p, _c_void_p, _c_void_p,
-    ctypes.c_int, ctypes.c_int]
+    ctypes.c_int, ctypes.c_int, ctypes.c_int]  # N, V, n_valid
 
 # Async cross entropy (no D2H sync — loss stays on GPU, read later)
 _lib.cuda_cross_entropy_forward_dev_async.restype = None
 _lib.cuda_cross_entropy_forward_dev_async.argtypes = [
     _c_void_p, _c_void_p, _c_void_p, _c_void_p,
-    ctypes.c_int, ctypes.c_int]
+    ctypes.c_int, ctypes.c_int, ctypes.c_int]  # N, V, n_valid
 _lib.cuda_read_last_loss.restype = ctypes.c_float
 _lib.cuda_read_last_loss.argtypes = []
 
@@ -228,6 +228,12 @@ _lib.cuda_fused_residual_layernorm_dev.argtypes = [
 _lib.cuda_sum_over_batch_acc_dev.restype = None
 _lib.cuda_sum_over_batch_acc_dev.argtypes = [_c_void_p, _c_void_p,
                                               ctypes.c_int, ctypes.c_int, ctypes.c_int]
+
+# Gradient pre-scale used by the three cuda_fused_adamw_step* calls (1.0 = off)
+_lib.cuda_set_grad_prescale.restype = None
+_lib.cuda_set_grad_prescale.argtypes = [ctypes.c_float]
+_lib.cuda_get_grad_prescale.restype = ctypes.c_float
+_lib.cuda_get_grad_prescale.argtypes = []
 
 # Fused multi-tensor AdamW (clip + update + zero_grad + optional FP16 cast in 2 kernels)
 _lib.cuda_fused_adamw_step.restype = ctypes.c_float
@@ -1563,25 +1569,43 @@ class GpuOps:
         return grad_x
 
     @staticmethod
-    def cross_entropy(logits, targets):
-        """Returns (loss_scalar, grad_logits). logits: (N,V), targets: (N,) int32 on GPU."""
+    def _ce_n_valid(N, n_valid):
+        """Divisor of the cross-entropy mean: N unless the caller counted ignored rows."""
+        if n_valid is None:
+            return N
+        n_valid = int(n_valid)
+        if not 0 <= n_valid <= N:
+            raise ValueError("cross_entropy: n_valid=%d is outside 0..N=%d" % (n_valid, N))
+        return n_valid
+
+    @staticmethod
+    def cross_entropy(logits, targets, n_valid=None):
+        """Returns (loss_scalar, grad_logits). logits: (N,V), targets: (N,) int32 on GPU.
+
+        A row with target < 0 is ignored (loss 0, zero gradient row). The
+        caller then passes n_valid = number of rows with target >= 0, counted
+        on the host; loss and gradient are means over n_valid. Without
+        ignored rows leave n_valid=None (= N)."""
         N, V = logits.shape
+        n_valid = GpuOps._ce_n_valid(N, n_valid)
         grad = GpuArray.empty(logits.shape)
         loss_buf = GpuArray.empty((N,))
         loss = _lib.cuda_cross_entropy_forward_dev(
-            logits.ptr, targets.ptr, grad.ptr, loss_buf.ptr, N, V)
+            logits.ptr, targets.ptr, grad.ptr, loss_buf.ptr, N, V, n_valid)
         loss_buf.free()
         return float(loss), grad
 
     @staticmethod
-    def cross_entropy_async(logits, targets):
+    def cross_entropy_async(logits, targets, n_valid=None):
         """Async CE: returns only grad. Loss stays on GPU — read with read_last_loss() after sync.
-        Eliminates D2H sync barrier between forward and backward passes."""
+        Eliminates D2H sync barrier between forward and backward passes.
+        n_valid: as in cross_entropy."""
         N, V = logits.shape
+        n_valid = GpuOps._ce_n_valid(N, n_valid)
         grad = GpuArray.empty(logits.shape)
         loss_buf = GpuArray.empty((N,))
         _lib.cuda_cross_entropy_forward_dev_async(
-            logits.ptr, targets.ptr, grad.ptr, loss_buf.ptr, N, V)
+            logits.ptr, targets.ptr, grad.ptr, loss_buf.ptr, N, V, n_valid)
         loss_buf.free()
         return grad
 
@@ -1600,8 +1624,15 @@ class GpuOps:
         """Fused LM head + cross-entropy: logits = x @ W^T + bias → CE loss + grad_x.
         Never materializes the (BS, V) logits tensor.
         x_2d: (BS, D), W_fp16: GpuArrayFP16 (V, D), bias: (V,), targets: (BS,) int32.
-        Returns (loss_scalar, grad_x: GpuArray (BS, D))."""
+        Returns (loss_scalar, grad_x: GpuArray (BS, D)).
+
+        No ignore index here: a target < 0 raises ValueError (use
+        cross_entropy(..., n_valid=) for packed-document targets)."""
         BS = x_2d.shape[0]
+        _tg = np.empty((BS,), dtype=np.int32)
+        _lib.cuda_memcpy_d2h(_tg.ctypes.data, targets.ptr, BS * 4)
+        if int(_tg.min()) < 0:
+            raise ValueError("fused_lm_head_ce: negative (ignored) targets are not supported")
         grad_x = GpuArray.empty((BS, D))
         loss = _lib.cuda_fused_lm_head_ce_dev(
             x_2d.ptr, W_fp16.ptr, bias.ptr, targets.ptr, grad_x.ptr,

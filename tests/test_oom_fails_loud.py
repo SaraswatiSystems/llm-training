@@ -1,6 +1,6 @@
 """A CUDA OOM must abort loudly, never print a number.
 
-Before this gate (bug-silent-cuda-oom, found 2026-09-21 by benchmark-verifier):
+Before this gate (found 2026-09-21 while verifying a benchmark):
 CUDA_CHECK fprintf'd and fell through, cudaMalloc returned NULL, VRAMPool stored
 `_alloc_size[None]` and handed `None` back as a device pointer -- so a run that
 never allocated its memory still printed

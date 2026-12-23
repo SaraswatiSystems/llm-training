@@ -1184,8 +1184,11 @@ extern "C" void cuda_layer_norm_backward(
 __global__ void cross_entropy_kernel(
     const float* logits, const int* targets,
     float* loss_out, float* grad_out,
-    int N, int V
+    int N, int V, int n_valid
 ) {
+    /* n_valid: number of rows with target >= 0 (the mean's divisor). A row
+     * with target < 0 is ignored: loss 0 and a zero gradient row. Callers
+     * without ignored targets pass n_valid = N. */
     extern __shared__ float shmem[];
     int sample = blockIdx.x;
     int tid = threadIdx.x;
@@ -1228,7 +1231,15 @@ __global__ void cross_entropy_kernel(
     __syncthreads();
 
     float inv_total = 1.0f / total;
-    float inv_N = 1.0f / N;
+    float inv_N = 1.0f / n_valid;
+
+    /* Ignored row (target < 0): all barriers are behind us, and every thread
+     * of this block takes the same branch. */
+    if (target < 0) {
+        if (tid == 0) loss_out[sample] = 0.0f;
+        for (int j = tid; j < V; j += blockDim.x) grow[j] = 0.0f;
+        return;
+    }
 
     /* Compute loss using numerically stable log-softmax:
      * loss = -(logit[target] - max) + log(sum_exp)
@@ -1423,9 +1434,13 @@ extern "C" float cuda_cross_entropy_forward(
     if (t > MAX_THREADS_PER_BLOCK) t = MAX_THREADS_PER_BLOCK;
     threads = t;
 
+    int n_valid = 0;
+    for (int i = 0; i < N; i++) if (h_targets[i] >= 0) n_valid++;
+    if (n_valid < 1) n_valid = 1;
+
     size_t shmem_bytes = threads * sizeof(float);
     cross_entropy_kernel<<<N, threads, shmem_bytes, _stream>>>(
-        d_logits, d_targets, d_loss, d_grad_out, N, V);
+        d_logits, d_targets, d_loss, d_grad_out, N, V, n_valid);
 
     /* Copy gradient back */
     CUDA_CHECK(cudaMemcpy(h_grad_out, d_grad_out, size_logits, cudaMemcpyDeviceToHost));
@@ -1436,7 +1451,7 @@ extern "C" float cuda_cross_entropy_forward(
 
     float total_loss = 0.0f;
     for (int i = 0; i < N; i++) total_loss += h_loss[i];
-    total_loss /= N;
+    total_loss /= n_valid;
 
     free(h_loss);
     CUDA_CHECK(cudaFree(d_logits));
@@ -2128,14 +2143,15 @@ __global__ void multi_adamw_kernel_gpu_norm(
     float lr, float beta1, float beta2, float eps,
     float weight_decay, float bc1, float bc2,
     const float* d_norm_sq, float max_norm,
-    __half* const* fp16_ptrs, int has_fp16
+    __half* const* fp16_ptrs, int has_fp16,
+    float prescale  /* gradients are stored multiplied by 1/prescale; 1.0f = as before */
 ) {
     /* Compute grad_scale from GPU-resident norm (shared mem, 1 sqrtf per block) */
     __shared__ float s_grad_scale;
     if (threadIdx.x == 0) {
-        float total_norm = sqrtf(*d_norm_sq);
-        s_grad_scale = (max_norm > 0.0f && total_norm > max_norm)
-                     ? max_norm / (total_norm + 1e-6f) : 1.0f;
+        float total_norm = sqrtf(*d_norm_sq) * prescale;
+        s_grad_scale = prescale * ((max_norm > 0.0f && total_norm > max_norm)
+                     ? max_norm / (total_norm + 1e-6f) : 1.0f);
     }
     __syncthreads();
     float grad_scale = s_grad_scale;
@@ -2175,13 +2191,14 @@ __global__ void multi_adamw_kernel_gpu_norm_fp16mv(
     float lr, float beta1, float beta2, float eps,
     float weight_decay, float bc1, float bc2,
     const float* d_norm_sq, float max_norm,
-    __half* const* fp16_ptrs, int has_fp16
+    __half* const* fp16_ptrs, int has_fp16,
+    float prescale  /* gradients are stored multiplied by 1/prescale; 1.0f = as before */
 ) {
     __shared__ float s_grad_scale;
     if (threadIdx.x == 0) {
-        float total_norm = sqrtf(*d_norm_sq);
-        s_grad_scale = (max_norm > 0.0f && total_norm > max_norm)
-                     ? max_norm / (total_norm + 1e-6f) : 1.0f;
+        float total_norm = sqrtf(*d_norm_sq) * prescale;
+        s_grad_scale = prescale * ((max_norm > 0.0f && total_norm > max_norm)
+                     ? max_norm / (total_norm + 1e-6f) : 1.0f);
     }
     __syncthreads();
     float grad_scale = s_grad_scale;
@@ -2256,13 +2273,14 @@ __global__ void multi_adamw_kernel_gpu_norm_bf16mv(
     float lr, float beta1, float beta2, float eps,
     float weight_decay, float bc1, float bc2,
     const float* d_norm_sq, float max_norm,
-    __half* const* fp16_ptrs, int has_fp16, int step
+    __half* const* fp16_ptrs, int has_fp16, int step,
+    float prescale  /* gradients are stored multiplied by 1/prescale; 1.0f = as before */
 ) {
     __shared__ float s_grad_scale;
     if (threadIdx.x == 0) {
-        float total_norm = sqrtf(*d_norm_sq);
-        s_grad_scale = (max_norm > 0.0f && total_norm > max_norm)
-                     ? max_norm / (total_norm + 1e-6f) : 1.0f;
+        float total_norm = sqrtf(*d_norm_sq) * prescale;
+        s_grad_scale = prescale * ((max_norm > 0.0f && total_norm > max_norm)
+                     ? max_norm / (total_norm + 1e-6f) : 1.0f);
     }
     __syncthreads();
     float grad_scale = s_grad_scale;
@@ -2547,8 +2565,9 @@ void cuda_layer_norm_backward_residual_dev(
 float cuda_cross_entropy_forward_dev(
     const float* d_logits, const int* d_targets,
     float* d_grad_out, float* d_loss,
-    int N, int V
+    int N, int V, int n_valid
 ) {
+    if (n_valid < 1) n_valid = 1;
     int threads = (V < BLOCK_SIZE) ? V : BLOCK_SIZE;
     int t = 1;
     while (t < threads) t <<= 1;
@@ -2556,22 +2575,22 @@ float cuda_cross_entropy_forward_dev(
     threads = t;
     size_t shmem_bytes = threads * sizeof(float);
     cross_entropy_kernel<<<N, threads, shmem_bytes, _stream>>>(
-        d_logits, d_targets, d_loss, d_grad_out, N, V);
+        d_logits, d_targets, d_loss, d_grad_out, N, V, n_valid);
 
     /* Copy per-sample losses to host and sum */
     float* h_loss = (float*)malloc(N * sizeof(float));
     CUDA_CHECK(cudaMemcpy(h_loss, d_loss, N * sizeof(float), cudaMemcpyDeviceToHost));
     float total_loss = 0.0f;
     for (int i = 0; i < N; i++) total_loss += h_loss[i];
-    total_loss /= N;
+    total_loss /= n_valid;
     free(h_loss);
     return total_loss;
 }
 
 /* --- Async cross-entropy: loss stays on GPU, no D2H sync --- */
 
-/* Simple sum-reduction kernel: sum N floats, divide by N, store to *out */
-__global__ void reduce_mean_kernel(const float* __restrict__ data, float* out, int N) {
+/* Simple sum-reduction kernel: sum N floats, divide by denom, store to *out */
+__global__ void reduce_mean_kernel(const float* __restrict__ data, float* out, int N, int denom) {
     extern __shared__ float sdata[];
     int tid = threadIdx.x;
     float sum = 0.0f;
@@ -2583,7 +2602,7 @@ __global__ void reduce_mean_kernel(const float* __restrict__ data, float* out, i
         if (tid < s) sdata[tid] += sdata[tid + s];
         __syncthreads();
     }
-    if (tid == 0) *out = sdata[0] / (float)N;
+    if (tid == 0) *out = sdata[0] / (float)denom;
 }
 
 /* Static pinned buffer for deferred loss readback */
@@ -2593,8 +2612,9 @@ static float* _d_loss_scalar = NULL;
 void cuda_cross_entropy_forward_dev_async(
     const float* d_logits, const int* d_targets,
     float* d_grad_out, float* d_loss_buf,
-    int N, int V
+    int N, int V, int n_valid
 ) {
+    if (n_valid < 1) n_valid = 1;
     int threads = (V < BLOCK_SIZE) ? V : BLOCK_SIZE;
     int t = 1;
     while (t < threads) t <<= 1;
@@ -2602,7 +2622,7 @@ void cuda_cross_entropy_forward_dev_async(
     threads = t;
     size_t shmem_bytes = threads * sizeof(float);
     cross_entropy_kernel<<<N, threads, shmem_bytes, _stream>>>(
-        d_logits, d_targets, d_loss_buf, d_grad_out, N, V);
+        d_logits, d_targets, d_loss_buf, d_grad_out, N, V, n_valid);
 
     /* Reduce per-sample losses on GPU → single scalar */
     if (!_d_loss_scalar) {
@@ -2614,7 +2634,7 @@ void cuda_cross_entropy_forward_dev_async(
     int rthreads = 256;
     if (N < rthreads) { rthreads = 1; while (rthreads < N) rthreads <<= 1; }
     reduce_mean_kernel<<<1, rthreads, rthreads * sizeof(float), _stream>>>(
-        d_loss_buf, _d_loss_scalar, N);
+        d_loss_buf, _d_loss_scalar, N, n_valid);
 
     /* Async D2H of single float to pinned memory — CPU doesn't block */
     CUDA_CHECK(cudaMemcpyAsync(_pinned_loss, _d_loss_scalar, sizeof(float),
@@ -5993,6 +6013,17 @@ void cuda_sum_over_batch_acc_dev(const float* d_src, float* d_dst, int B, int S,
     sum_over_batch_acc_kernel<<<grid, BLOCK_SIZE, 0, _stream>>>(d_src, d_dst, B, S, D);
 }
 
+/* Gradient pre-scale for the three cuda_fused_adamw_step* entry points below.
+ * The model can leave every parameter gradient multiplied by a power of two s
+ * (so the FP16 backward does not underflow); the caller then sets 1/s here and
+ * the step applies it inside the AdamW kernel: the norm it returns and clips
+ * on, and the gradient that enters m and v, are in true (unscaled) units.
+ * 1.0f (the default) is bit-identical to the code before this existed.
+ * Not used by cuda_fused_adamw_step_async or the pipelined/stream2 paths. */
+static float _grad_prescale = 1.0f;
+void cuda_set_grad_prescale(float p) { _grad_prescale = p; }
+float cuda_get_grad_prescale() { return _grad_prescale; }
+
 /* Multi-tensor fused optimizer step:
  * 1. Compute total gradient norm across all params (1 kernel)
  * 2. Fused AdamW + clip + zero_grad in one kernel
@@ -6032,12 +6063,12 @@ float cuda_fused_adamw_step(
         (const int*)d_offsets, n_params, total_elems,
         lr, beta1, beta2, eps, weight_decay, bc1, bc2,
         d_norm_sq, max_norm,
-        (__half* const*)d_fp16_ptrs, has_fp16);
+        (__half* const*)d_fp16_ptrs, has_fp16, _grad_prescale);
 
     /* D2H AFTER both kernels queued — GPU runs adamw while CPU waits for norm */
     float norm_sq;
     CUDA_CHECK(cudaMemcpy(&norm_sq, d_norm_sq, sizeof(float), cudaMemcpyDeviceToHost));
-    return sqrtf(norm_sq);
+    return sqrtf(norm_sq) * _grad_prescale;
 }
 
 float cuda_read_last_grad_norm() {
@@ -6072,7 +6103,7 @@ void cuda_fused_adamw_step_async(
         (const int*)d_offsets, n_params, total_elems,
         lr, beta1, beta2, eps, weight_decay, bc1, bc2,
         d_norm_sq, max_norm,
-        (__half* const*)d_fp16_ptrs, has_fp16);
+        (__half* const*)d_fp16_ptrs, has_fp16, 1.0f);
 
     /* NO D2H — returns immediately */
 }
@@ -6105,11 +6136,11 @@ float cuda_fused_adamw_step_fp16mv(
         (const int*)d_offsets, n_params, total_elems,
         lr, beta1, beta2, eps, weight_decay, bc1, bc2,
         d_norm_sq, max_norm,
-        (__half* const*)d_fp16_ptrs, has_fp16);
+        (__half* const*)d_fp16_ptrs, has_fp16, _grad_prescale);
 
     float norm_sq;
     CUDA_CHECK(cudaMemcpy(&norm_sq, d_norm_sq, sizeof(float), cudaMemcpyDeviceToHost));
-    return sqrtf(norm_sq);
+    return sqrtf(norm_sq) * _grad_prescale;
 }
 
 /* BF16 m/v variant of cuda_fused_adamw_step.
@@ -6142,11 +6173,11 @@ float cuda_fused_adamw_step_bf16mv(
         (const int*)d_offsets, n_params, total_elems,
         lr, beta1, beta2, eps, weight_decay, bc1, bc2,
         d_norm_sq, max_norm,
-        (__half* const*)d_fp16_ptrs, has_fp16, step);
+        (__half* const*)d_fp16_ptrs, has_fp16, step, _grad_prescale);
 
     float norm_sq;
     CUDA_CHECK(cudaMemcpy(&norm_sq, d_norm_sq, sizeof(float), cudaMemcpyDeviceToHost));
-    return sqrtf(norm_sq);
+    return sqrtf(norm_sq) * _grad_prescale;
 }
 
 /* FP16 m/v variant for stream2 (pipelined backward path) */

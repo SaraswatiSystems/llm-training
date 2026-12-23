@@ -505,14 +505,21 @@ class DocPackedStreamingDataLoader:
       meta["target_mask"][b]   1 if the target belongs to the same document
                                as the input, 0 for a cross-document target
                                (the position holding an EOS, when one follows)
-    pos_ids and target_mask have no consumer in the model yet (no ignore index
-    in the loss, no position-id input in Embedding.forward).
+    With model_inputs=True (what --pack_docs uses for the train loader) the
+    two reach the model: every target whose target_mask is 0 is written as
+    IGNORE_TARGET (-1, ignored by gpu.cross_entropy), and __iter__ yields the
+    5-tuple (inputs, targets, doc_ids, pos_ids, n_valid), n_valid = number of
+    targets >= 0 in the batch. iter_with_meta() then also carries the -1
+    targets and meta["n_valid"]. Default (False): targets untouched, 3-tuple.
     """
+
+    IGNORE_TARGET = -1
 
     EOS_ID = 3
 
     def __init__(self, dataset, batch_size, seq_len, shuffle=False, seed=None,
-                 eos_id=None):
+                 eos_id=None, model_inputs=False):
+        self.model_inputs = model_inputs
         self.dataset = dataset
         self.batch_size = batch_size
         self.seq_len = seq_len
@@ -569,6 +576,7 @@ class DocPackedStreamingDataLoader:
         B = self.batch_size
         inputs, targets, doc_ids = [], [], []
         m_starts, m_cont, m_pos, m_mask = [], [], [], []
+        n_valid = 0
 
         buf = _arr.array('i')    # pending token stream
         starts = []              # buffer indices where a document starts (ascending)
@@ -604,7 +612,17 @@ class DocPackedStreamingDataLoader:
                     mask[S - 1] = 0
 
                 inputs.append(buf[off:off + S])
-                targets.append(buf[off + 1:off + S + 1])
+                tgt = buf[off + 1:off + S + 1]
+                if self.model_inputs:
+                    n_ignored = 0
+                    for st in row_starts:
+                        tgt[st - 1] = self.IGNORE_TARGET
+                        n_ignored += 1
+                    if next_row_starts_doc:
+                        tgt[S - 1] = self.IGNORE_TARGET
+                        n_ignored += 1
+                    n_valid += S - n_ignored
+                targets.append(tgt)
                 doc_ids.append(dids)
                 m_starts.append(row_starts)
                 m_cont.append(cont)
@@ -613,11 +631,14 @@ class DocPackedStreamingDataLoader:
                 off += S
 
                 if len(inputs) == B:
-                    yield (inputs, targets, doc_ids,
-                           {"doc_starts": m_starts, "continues": m_cont,
-                            "pos_ids": m_pos, "target_mask": m_mask})
+                    meta = {"doc_starts": m_starts, "continues": m_cont,
+                            "pos_ids": m_pos, "target_mask": m_mask}
+                    if self.model_inputs:
+                        meta["n_valid"] = n_valid
+                    yield (inputs, targets, doc_ids, meta)
                     inputs, targets, doc_ids = [], [], []
                     m_starts, m_cont, m_pos, m_mask = [], [], [], []
+                    n_valid = 0
 
             if off:
                 del buf[:off]
@@ -626,17 +647,25 @@ class DocPackedStreamingDataLoader:
                 off = 0
 
     def __iter__(self):
-        for inputs, targets, doc_ids, _meta in self.iter_with_meta():
-            yield inputs, targets, doc_ids
+        for inputs, targets, doc_ids, meta in self.iter_with_meta():
+            if self.model_inputs:
+                yield inputs, targets, doc_ids, meta["pos_ids"], meta["n_valid"]
+            else:
+                yield inputs, targets, doc_ids
 
 
 def create_doc_packed_streaming_dataloaders(token_file_path, seq_len, batch_size,
                                             chunk_size=100_000, train_split=0.9,
-                                            seed=None, pack_val=False):
+                                            seed=None, pack_val=False,
+                                            model_inputs=False):
     """Train loader = DocPackedStreamingDataLoader over exactly the train range
     of create_streaming_dataloaders. Val loader = the UNPACKED loader of
     create_streaming_dataloaders unless pack_val, so validation loss stays
     comparable with unpacked runs (decision 2026-12-17).
+
+    model_inputs=True: the TRAIN loader yields -1 targets across document
+    boundaries plus per-document pos_ids and n_valid (see the class). A packed
+    val loader stays a plain 3-tuple loader.
 
     Returns:
         (train_loader, val_loader)
@@ -645,13 +674,58 @@ def create_doc_packed_streaming_dataloaders(token_file_path, seq_len, batch_size
         token_file_path, seq_len, batch_size,
         chunk_size=chunk_size, train_split=train_split)
     train_loader = DocPackedStreamingDataLoader(
-        plain_train.dataset, batch_size, seq_len, shuffle=True, seed=seed)
+        plain_train.dataset, batch_size, seq_len, shuffle=True, seed=seed,
+        model_inputs=model_inputs)
     if pack_val:
         val_loader = DocPackedStreamingDataLoader(
             plain_val.dataset, batch_size, seq_len, shuffle=False)
     else:
         val_loader = plain_val
     return train_loader, val_loader
+
+
+# --- Training-stream skip (--data_skip_tokens) ---------------------------
+# Placed here so that everything above stays byte-identical to the loaders
+# that existed before it.
+
+def resolve_data_skip(train_loader, skip_tokens):
+    """Turn a token offset into the TRAINING split into a start chunk for
+    skipped_stream_loader.
+
+    The unpacked StreamingDataLoader reads the split in chunks of
+    dataset.chunk_size tokens in file order and shuffles samples only inside
+    a chunk, so the stream can honestly be advanced only by whole chunks:
+    skip_tokens is rounded DOWN to a chunk boundary. Returns
+    (start_chunk, effective_skip_tokens, batches_skipped), where
+    batches_skipped is the number of batches a pass from chunk 0 yields
+    before reaching start_chunk. Raises ValueError (one-line message) if
+    skip_tokens is negative or not inside the training split.
+    """
+    ds = train_loader.dataset
+    if skip_tokens < 0:
+        raise ValueError(f"--data_skip_tokens {skip_tokens} is negative.")
+    if skip_tokens >= ds.total_tokens:
+        raise ValueError(f"--data_skip_tokens {skip_tokens} is beyond the training split "
+                         f"({ds.total_tokens} tokens).")
+    start_chunk = skip_tokens // ds.chunk_size
+    # Every skipped chunk is a full one (only the last chunk of the split can be short).
+    per_chunk = ((ds.chunk_size - 1) // ds.seq_len) // train_loader.batch_size
+    return start_chunk, start_chunk * ds.chunk_size, start_chunk * per_chunk
+
+
+def skipped_stream_loader(train_loader, start_chunk):
+    """A StreamingDataLoader over chunks start_chunk.. of train_loader's split
+    (same chunk boundaries, batch size, shuffle and drop_last). One pass over
+    it yields what a pass over train_loader yields from that chunk on; the
+    caller goes back to train_loader itself for the wrap-around pass."""
+    ds = train_loader.dataset
+    view = _OffsetStreamingDataset(
+        ds.path, ds.seq_len, ds.chunk_size,
+        start_token=ds.start_token + start_chunk * ds.chunk_size,
+        end_token=ds.end_token)
+    return StreamingDataLoader(view, train_loader.batch_size,
+                               shuffle=train_loader.shuffle,
+                               drop_last=train_loader.drop_last)
 
 
 # ============================================================

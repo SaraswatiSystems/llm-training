@@ -2,9 +2,11 @@
 
 The LLM Training Framework trains GPT-2 from scratch on one NVIDIA GPU, with no PyTorch in the training path. The forward pass, the hand-written backward pass, the optimizer and the GPU memory manager are all in this repository, in Python over custom CUDA kernels. The only Python dependency is NumPy.
 
-This wiki teaches it in three ways: **read** the guides, **copy** the examples (the commands and Python examples here were run against release 1.0.0 on an RTX 3090), and **practise** with the labs.
+This wiki teaches it in three ways: **read** the guides, **copy** the examples (the commands and Python examples here were run against release 1.0.0 on an RTX 3090; they were not all re-run for later releases), and **practise** with the labs.
 
-> Release 1.0.0 is the training stack only, developed and tested on one GPU model, the RTX 3090. Read [Limitations and FAQ](Limitations-and-FAQ.md) before you plan a long run.
+> Release 1.1.0 is the training stack only, developed and tested on one GPU model, the RTX 3090. Read [Limitations and FAQ](Limitations-and-FAQ.md) before you plan a long run.
+>
+> **Do not use 1.0.0.** Version 1.0.0 has four gradient bugs, fixed in 1.0.1; see the [CHANGELOG](https://github.com/SaraswatiSystems/llm-training/blob/main/CHANGELOG.md). Three models trained with this code are on [Hugging Face](https://huggingface.co/saraswatisystems).
 
 ## Start here
 
@@ -30,6 +32,7 @@ This wiki teaches it in three ways: **read** the guides, **copy** the examples (
 
 ## Practise
 
+- [Six FP16 Gradient Bugs](Gradient-Bugs.md): case study of six gradient bugs in the hand-written FP16 backward pass, how each was found, and what the trained models show.
 - [Practice Labs](Practice-Labs.md): nine labs from beginner to advanced, each with hidden solutions.
 - [Cheat Sheet](Cheat-Sheet.md): one page of the most used commands and calls.
 

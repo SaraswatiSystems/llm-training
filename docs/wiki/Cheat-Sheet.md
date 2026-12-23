@@ -28,11 +28,11 @@ python scripts/download_wikipedia.py --tokenize      # full English Wikipedia, t
 ```text
 python training/train_gpt2_gpu.py --max_iters 200 --eval_interval 100      # quick start, Small
 
-Small    --d_model 768  --n_heads 12 --n_layers 12 --batch_size 32 --learning_rate 3e-4
+Small    --d_model 768  --n_heads 12 --n_layers 12 --batch_size 32 --learning_rate 1.5e-4
 Medium   --d_model 1024 --n_heads 16 --n_layers 24 --batch_size 8  --learning_rate 1e-4
              --warmup_steps 500 --grad_skip 10.0
-Large    --d_model 1280 --n_heads 20 --n_layers 36 --batch_size 14 --learning_rate 1e-4
-             --warmup_steps 500 --grad_skip 10.0 --fp16_cache
+Large    --d_model 1280 --n_heads 20 --n_layers 36 --batch_size 8  --learning_rate 6e-5
+             --warmup_steps 500 --grad_skip 100 --fp16_cache
 Tiny     --d_model 256  --n_heads 4  --n_layers 4  --batch_size 16
 ```
 
@@ -62,7 +62,7 @@ Rule: `n_heads = d_model / 64`.
 ```text
 --recompute            less VRAM, about 15-20% slower
 --fp16_cache           FP16 activation cache; use for Large
---bf16_mv              BF16 Adam moments; verified on Small and Medium
+--bf16_mv              BF16 Adam moments; checked over 300 steps only
 --fp16_mv              do not use: can diverge
 Out of VRAM?           lower --batch_size, then --recompute, then --fp16_cache
 ```

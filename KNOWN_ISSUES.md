@@ -1,6 +1,6 @@
-# Known issues and limits, version 1.0.1
+# Known issues and limits, version 1.1.0
 
-Dated 2026-12-22. "Untested" means nobody has run it; it does not mean it is known to fail.
+Dated 2026-12-23. "Untested" means nobody has run it; it does not mean it is known to fail.
 
 ## Hardware
 
@@ -27,7 +27,9 @@ Dated 2026-12-22. "Untested" means nobody has run it; it does not mean it is kno
 ## Training options
 
 - **Trainer defaults do not suit Medium and Large.** The defaults are learning rate 3e-4 and 50 warm-up steps. Use the recipes in the README. For Small, 1.5e-4 is better than the default 3e-4.
-- **Gradient accumulation (`--accum_steps` above 1) loses gradient precision.** The accumulation logic is correct, but FP16 gradient error grows with the number of tokens per update: on Large, about 1.8% at 2,048 tokens per update, 4.1% at 4,096 and 9.3% at 8,192 (measured 2026-12-22). The same holds for a large batch without accumulation. Keep `--accum_steps 1` and at most about 2,048 to 4,096 tokens per update until this is fixed.
+- **FP16 gradient error grows with the number of tokens in one backward pass** on the default path: on Large, about 1.8% at 2,048 tokens and 4.3% at 4,096 (against a high-precision reference). `--carry_grad_scale` removes this (0.11% at 4,096 tokens) at 0.6% to 1.0% step time; it is off by default because paired Small runs showed no difference in validation loss, and no long run has used it yet.
+- **`--carry_grad_scale` assumes every micro-batch of an update has the same batch size and context length.** The trainer always does this. Code that calls the model directly and accumulates micro-batches of different sizes with `carry_loss_scale` on gets a wrongly scaled gradient, because the scale of the last micro-batch is applied to all of them.
+- **Gradient accumulation (`--accum_steps` above 1)** is fixed in 1.1.0: the accumulated gradient has the error of one micro-batch (1.8% for 4 micro-batches of 2 sequences on Large at context 1024, without `--carry_grad_scale`). One 50,000-update run has used it. Keep the micro-batch at about 2,048 tokens on the default path.
 - **`--fp16_mv`** (optimizer state in FP16) makes training diverge. Do not use it. **`--bf16_mv`** (optimizer state in the BF16 format) matched FP32 over 300 steps on Large and saves 2.9 GB, but its only long run was the one that stalled before the gradient fixes, and it has not been repeated since. The released models did not use it.
 - The alternative matrix-multiply backend named `cutlass` in `gpu_array.py` is optional and was not tested for this release. It needs CUTLASS cloned under `cuda/third_party/` (see THIRD_PARTY_NOTICES.md). The default backend (cuBLAS) is the one that was tested.
 - Do not add a dynamic gradient scaler (in the style of PyTorch's `GradScaler`) to the trainer. The output-layer fix applies its own scaling and the two together can overflow FP16.
@@ -38,10 +40,9 @@ Dated 2026-12-22. "Untested" means nobody has run it; it does not mean it is kno
 
 Document packing puts several short documents into one training sequence and stops attention from crossing document boundaries. It is off by default and incomplete:
 
-- Position numbers are not reset at the start of each document.
-- The token that follows an end-of-document marker is still used as a training target.
-- `--resume` restarts the data stream from the beginning.
-- A 200-step test with packing skipped 8 updates and reached validation loss 7.31, against no skipped updates and 6.82 without packing (one seed each, 50 warm-up steps). No model has been trained with it; do not use it for real runs.
+- Since 1.1.0 position numbers restart at each document and masked targets are left out of the loss.
+- `--resume` restarts the data stream from the beginning unless `--data_skip_tokens` is given; `--data_skip_tokens` is refused with packing.
+- Packed training is not validated. Short test runs with 50 warm-up steps stopped on the stall guard in 2 of 4 seeds; a 200-step test reached validation loss 7.32 against 6.82 without packing (one seed each). No model has been trained with it; do not use it for real runs.
 
 Separately, when the trainer finds end-of-document tokens (id 3) in the first 10,000 tokens of a token file, it switches to an older packing loader on its own. The released models were trained on a token file without such markers, so that loader was not used for them.
 
@@ -56,7 +57,8 @@ Separately, when the trainer finds end-of-document tokens (id 3) in the first 10
 
 - `make -f cuda/Makefile.cuda` with no target also builds the optional CUTLASS libraries, which need CUTLASS cloned under `cuda/third_party/`. Build with the named targets `tensor_ops_cuda.so tensor_ops_precision.so`.
 - The compiler prints warnings when building the kernels.
-- `tests/test_doc_packing_loader.py` skips one comparison that needs the project's private git history.
+- `tests/test_doc_packing_loader.py` skips one comparison that needs the project's private git history. `tests/test_data_skip_tokens.py` compares the loader with the one in the `v1.0.1` tag, so it needs a git checkout with tags; from an archive download it prints SKIP.
+- `tests/test_grad_accum_equivalence.py` is a measurement harness: it needs a tokenized Wikipedia file (at `data/wikipedia/wikipedia_en.tokens`, or set `TOKEN_FILE`) and, for the Large figures, a trained checkpoint.
 - `tests/test_hf_release_gpt2.py` skips its tokenizer checks and its real-checkpoint part when no trained checkpoint is present, and skips its PyTorch checks without PyTorch 2.6 or later and transformers.
 - `scripts/eval_full_val.py` has presets whose default checkpoint paths are the directories used on the development machine. Pass `--checkpoint` and `--token_file` explicitly. It writes its result into a `logs/` directory. It was not re-run from the exported tree for this release.
 
@@ -67,4 +69,4 @@ Separately, when the trainer finds end-of-document tokens (id 3) in the first 10
 
 ## Not in this release
 
-Inference serving, quantisation and anything for models other than GPT-2 are separate work and are not part of version 1.0.1.
+Inference serving, quantisation and anything for models other than GPT-2 are separate work and are not part of version 1.1.0.

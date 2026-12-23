@@ -85,14 +85,22 @@ class GpuEmbedding:
             (self.pos_weight, self.d_pos_weight),
         ]
 
-    def forward(self, token_ids_gpu, B, S, training=True):
-        """token_ids_gpu: GpuArray of int32 (B*S,)"""
+    def forward(self, token_ids_gpu, B, S, training=True, pos_ids=None):
+        """token_ids_gpu: GpuArray of int32 (B*S,)
+        pos_ids: optional GpuArray of int32 (B*S,), the position of each token
+        inside its own document (packed documents). The caller owns it and
+        frees it after backward. None = positions 0..S-1 in every row."""
         D = self.d_model
         # Gather token embeddings
         output = gpu.embedding_gather(self.token_weight, token_ids_gpu, B * S, D)
         output = output.reshape(B, S, D)
         # Add positional embeddings
-        gpu.pos_embedding_add(output, self.pos_weight, B, S, D)
+        if pos_ids is None:
+            gpu.pos_embedding_add(output, self.pos_weight, B, S, D)
+        else:
+            pos_emb = gpu.embedding_gather(self.pos_weight, pos_ids, B * S, D)
+            gpu.add_(output, pos_emb)
+            pos_emb.free()
 
         if training and self.dropout > 0:
             self._rng_counter += 1
@@ -100,10 +108,13 @@ class GpuEmbedding:
             self._cache = (token_ids_gpu, B, S, drop_mask)
         else:
             self._cache = (token_ids_gpu, B, S, None)
+        self._pos_ids = pos_ids
         return output
 
     def backward(self, grad_out):
         token_ids_gpu, B, S, drop_mask = self._cache
+        pos_ids = getattr(self, "_pos_ids", None)
+        self._pos_ids = None
         D = self.d_model
         if drop_mask is not None:
             grad_out = gpu.mul(grad_out, drop_mask)
@@ -112,7 +123,10 @@ class GpuEmbedding:
         gpu.embedding_scatter_add(self.d_token_weight, token_ids_gpu, grad_flat, B * S, D)
         # Sum grad_out over batch: (B, S, D) → accumulate into d_pos_weight (S, D)
         # d_pos_weight is (max_seq_len, D), we add to first S rows
-        gpu.sum_over_batch_acc(grad_out, self.d_pos_weight, B, S, D)
+        if pos_ids is None:
+            gpu.sum_over_batch_acc(grad_out, self.d_pos_weight, B, S, D)
+        else:
+            gpu.embedding_scatter_add(self.d_pos_weight, pos_ids, grad_flat, B * S, D)
         # Free cached activations
         if drop_mask is not None:
             drop_mask.free()
@@ -703,6 +717,22 @@ class GPTGpu:
         # Micro-batches per optimizer step. The trainer sets it when it
         # multiplies grad_logits by 1/accum; it only feeds _lm_head_grad_scale.
         self.grad_accum_steps = 1
+        # carry_loss_scale: keep the LM-head pow2 scale s in the gradient through
+        # the whole backward (final norm, every block, embedding) instead of
+        # dividing it out at the head's dX. Every parameter gradient then comes
+        # out multiplied by loss_scale and the caller must set the optimizer's
+        # grad_unscale = 1/loss_scale (training/train_gpt2_gpu.py does, with
+        # --carry_grad_scale). Without
+        # it the body's FP16 casts see |g| ~ 1/(B*S) and their tail flushes to
+        # zero (Large: 1.8% gradient error at 2,048 tokens, 4.3% at 4,096). Default False: the
+        # backward and its gradients are exactly as before. backward_pipelined
+        # always uses the head-only scale. Range: the scale assumes
+        # |grad_logits| <= 1/(B*S). A packed batch normalised by n_valid valid
+        # targets can reach B*S/n_valid after scaling (measured 111 at 37 of
+        # 4,096); FP16 overflows at 65504, i.e. only for B*S >= 65,536 with
+        # about one valid target.
+        self.carry_loss_scale = False
+        self.loss_scale = 1.0     # set by backward(); 1.0 unless carry_loss_scale
 
     def _lm_head_grad_scale(self, B, S):
         """Power-of-two scale for the FP16 cast of grad_logits in the LM-head
@@ -726,7 +756,7 @@ class GPTGpu:
         params.append((self.lm_head_bias, self.d_lm_head_bias))
         return params
 
-    def forward(self, token_ids, training=True, B=None, S=None, doc_ids=None):
+    def forward(self, token_ids, training=True, B=None, S=None, doc_ids=None, pos_ids=None):
         """
         Args:
             token_ids: flat int data (list/array.array/tuple) with B and S params,
@@ -734,6 +764,8 @@ class GPTGpu:
             training: whether to apply dropout
             B, S: batch size and seq length (required for flat int path)
             doc_ids: optional GpuArray (B*S,) int32 for packed sequence masking
+            pos_ids: optional GpuArray (B*S,) int32, per-document positions
+                     (packed documents); None = 0..S-1 in every row
         Returns:
             logits: GpuArray (B, S, vocab_size)
         """
@@ -747,7 +779,7 @@ class GPTGpu:
         assert S <= self.max_seq_len
 
         # Embed
-        x = self.embedding.forward(ids_gpu, B, S, training=training)
+        x = self.embedding.forward(ids_gpu, B, S, training=training, pos_ids=pos_ids)
 
         # Transformer blocks — inter-block residual fused with next block's LN
         prev_x1 = None
@@ -783,12 +815,23 @@ class GPTGpu:
 
         grad_2d = grad_logits.reshape(B * S, V)
 
+        head_scale = self._lm_head_grad_scale(B, S)
+        if self.carry_loss_scale:
+            # Scale grad_logits once in FP32 (exact: power of two) and keep the
+            # scale: the head GEMMs then cast it as-is (scale 1.0), and the bias,
+            # dWte, dX and everything downstream carry loss_scale. grad_logits is
+            # modified in place; the caller frees it after backward.
+            gpu.scale(grad_2d, head_scale)
+            self.loss_scale = head_scale
+            head_scale = 1.0
+        else:
+            self.loss_scale = 1.0
+
         # d lm_head_bias += sum(grad_logits)
         gpu.sum_axis01_acc(grad_2d, self.d_lm_head_bias, V)
 
         # d_x_final = grad_logits @ token_weight — uses FP16 pre-cast weight
         x_2d = x_final.reshape(B * S, D)
-        head_scale = self._lm_head_grad_scale(B, S)
         d_x = gpu.matmul_grad_scaled(grad_2d, self.embedding.token_weight_fp16,
                                      head_scale)  # (B*S, D)
 
@@ -966,6 +1009,7 @@ class GPTGpu:
         # d_x_final = grad_logits @ token_weight
         x_2d = x_final.reshape(B * S, D)
         head_scale = self._lm_head_grad_scale(B, S)
+        self.loss_scale = 1.0    # pipelined path: head-only scale, gradients unscaled
         d_x = gpu.matmul_grad_scaled(grad_2d, self.embedding.token_weight_fp16,
                                      head_scale)
 

@@ -18,11 +18,11 @@ Three models trained with this code on English Wikipedia (context 1024, vocabula
 
 | Model | Parameters | Training | Validation loss (nats per token) |
 |---|---|---|---|
-| [gpt2-large-wiki-1024](https://huggingface.co/saraswatisystems/gpt2-large-wiki-1024) | 720M | 200,000 steps | 2.7741 ± 0.0050 |
+| [gpt2-large-wiki-1024](https://huggingface.co/saraswatisystems/gpt2-large-wiki-1024) | 720M | 250,000 steps | 2.6597 ± 0.0052 |
 | [gpt2-medium-wiki-1024](https://huggingface.co/saraswatisystems/gpt2-medium-wiki-1024) | 312M | 100,000 steps | 2.8679 ± 0.0040 |
 | [gpt2-small-wiki-1024](https://huggingface.co/saraswatisystems/gpt2-small-wiki-1024) | 92M | 10,000 steps | 3.4849 ± 0.0023 |
 
-Each is one seed, scored on about 2,000 batches spread over the validation split with `scripts/eval_full_val.py`. They were trained with version 1.0.1 of this code; version 1.0.0 has gradient bugs that 1.0.1 fixes (see [CHANGELOG.md](CHANGELOG.md)). `scripts/hf_release/` converts a checkpoint to `safetensors`.
+Each is one seed, scored on about 2,000 batches spread over the validation split with `scripts/eval_full_val.py`. They were trained with version 1.0.1 of this code (the last 50,000 steps of the Large model with version 1.1.0, using gradient accumulation); version 1.0.0 has gradient bugs that 1.0.1 fixes (see [CHANGELOG.md](CHANGELOG.md)). `scripts/hf_release/` converts a checkpoint to `safetensors`.
 
 ## What it is, and what it is not
 
@@ -118,8 +118,11 @@ Do not run a second GPU job while training: VRAM pressure has caused divergence.
 | `--grad_skip N` | OFF | Skip the optimizer step when the gradient norm exceeds N |
 | `--grad_skip_abort N` | 200 | With `--grad_skip`: exit with status 3 after N skipped steps in a row |
 | `--overwrite_checkpoints` | OFF | Allow a new run to start in a directory that already holds checkpoints |
+| `--carry_grad_scale` | OFF | Keep the gradient scale through the whole FP16 backward pass: FP16 gradient error on Large at 4,096 tokens falls from 4.3% to 0.11%, at 0.6-1.0% step time. Recommended with `--accum_steps` above 1 |
+| `--accum_steps N` | 1 | Accumulate N micro-batches per optimizer step (fixed in 1.1.0) |
+| `--data_skip_tokens N` | 0 | Start the training stream N tokens into the training split; use with `--resume` to continue through unseen text |
 | `--pack_docs` | OFF | Experimental: one document boundary mask per row in streaming mode. Packed training is not validated; see KNOWN_ISSUES.md |
-| `--bf16_mv` | OFF | BF16 Adam moments with stochastic rounding (verified on Small and Medium only) |
+| `--bf16_mv` | OFF | BF16 Adam moments with stochastic rounding (matched FP32 over 300 steps on Small, Medium and Large; no long run) |
 
 The benchmark numbers below assume the defaults in this table.
 
@@ -209,6 +212,10 @@ python tests/test_flash_attention_small_grad.py    # backward pass with small gr
 python tests/test_flash_attention_packed_docs.py   # document masks (1.0.1 fix)
 python tests/test_flash_attention_odd_seq.py       # context lengths that are not multiples of 64 (1.0.1 fix)
 python tests/test_doc_packing_loader.py            # CPU only
+python tests/test_data_skip_tokens.py              # CPU only; needs a git checkout with tags
+python tests/test_grad_prescale.py                 # optimizer gradient pre-scale (1.1.0)
+python tests/test_ce_ignore_index.py               # masked targets in the loss (1.1.0)
+python tests/test_packed_positions.py              # per-document positions (1.1.0)
 python tests/test_hf_release_gpt2.py               # converter; needs safetensors and tokenizers
 python tests/test_bf16_moments.py
 python tests/test_oom_fails_loud.py

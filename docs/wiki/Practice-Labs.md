@@ -12,7 +12,7 @@ Nine labs, from beginner to advanced. Each lab has a goal, tasks, a way to check
 4. Try every task before you open the solution. Use the linked guide and the [Cheat Sheet](Cheat-Sheet.md).
 5. Run the "Check yourself" lines. If no `AssertionError` appears, you are right.
 
-Every solution was run against release 1.0.0 on an RTX 3090. Each Python solution is a complete program. The labs need under 2 GB of VRAM.
+Every solution was run against release 1.0.0 on an RTX 3090; they were not re-run for later releases. Each Python solution is a complete program. The labs need under 2 GB of VRAM.
 
 Training is not bit-reproducible, so your loss values will differ a little from the ones shown here.
 

@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.1.0
+
+Gradient accumulation now works at full precision, an option removes the remaining FP16 gradient underflow, and a resumed run can continue through the data where it stopped. The default training path computes the same gradients as 1.0.1 at the same speed.
+
+### Fixed
+- **Gradient accumulation.** With `--accum_steps` above 1 each micro-batch gradient was divided by the number of micro-batches before the backward pass, which pushed the FP16 backward further into underflow. Micro-batch gradients are now accumulated unscaled and divided once before the optimizer step. On Large at context 1024, 4 micro-batches of 2 sequences: gradient error against a high-precision reference fell from about 7.6% to 1.8%, the level of one micro-batch.
+- **Packing: masked targets and positions.** With `--pack_docs`, padded and masked targets no longer contribute to the loss (the loss is averaged over valid targets), and position numbers restart at each document. Packed training is still not validated; see Known limits.
+
+### Added
+- `--carry_grad_scale` (off by default). Keeps the power-of-two gradient scale of the output layer through the whole backward pass and divides it out inside the optimizer step. This removes the FP16 underflow in the transformer blocks: gradient error on Large at context 1024, batch 4, fell from 4.3% to 0.11%, and on Small from 0.95% to 0.03%. It costs 0.6% to 1.0% step time. Paired runs on Small (two seeds, 2,000 steps) showed no difference in validation loss, and Medium (three seeds, 2,000 steps) showed none either: the paired difference changed sign between seeds, so it is an option, not the default. Recommended with gradient accumulation and with more than about 2,048 tokens per update.
+- `--data_skip_tokens N`. Starts the training stream N tokens into the training split (rounded down to a 500,000-token chunk, printed at start-up). Use it with `--resume` to continue through unseen text; without it a resumed run starts again at the beginning of the token file.
+- Tests: `test_grad_prescale.py`, `test_grad_accum_equivalence.py`, `test_data_skip_tokens.py`, `test_ce_ignore_index.py`, `test_packed_positions.py`.
+
+### Changed
+- `gpt2-large-wiki-1024` was trained for 50,000 more updates with this version (4 accumulated micro-batches of 2 sequences, `--data_skip_tokens`): validation loss 2.6597 ± 0.0052 at context 1024, against 2.7741 ± 0.0050 after the first 200,000 steps. It has seen twice the training tokens, so the gain shows that more training helped.
+- Step time on the default path is unchanged (within 0.1% of 1.0.1).
+
+### Known limits
+- Packed training (`--pack_docs`) is not validated. In short test runs with 50 warm-up steps it stopped on the stall guard in 2 of 4 seeds. Leave it off.
+- About 0.1% gradient error remains on Large with `--carry_grad_scale`; its source is not identified.
+- On `--resume` the learning rate does not warm up again, and the schedule is recomputed from the new `--max_iters`, so the rate can step up at the resume point.
+
 ## 1.0.1
 
 Bug-fix release. Version 1.0.0 computed wrong gradients in four places; the loss value was right, so training ran but learned worse than it should. Disregard training results obtained with 1.0.0. The models published on Hugging Face were trained with this version.

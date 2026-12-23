@@ -316,7 +316,34 @@ def test_default_path_unchanged(tmp):
             removed.append(line[1:].strip())
         elif line.startswith("+"):
             added.append(line[1:].strip())
-    check(removed == ["if use_packing:"], "trainer: only `if use_packing:` line changed (%r)" % removed)
+    # 2026-12-22: four more lines were replaced,
+    # each by the same call with an argument that is None / absent without --pack_docs
+    # (n_valid for the loss, pos_ids for the model).
+    expected_removed = [
+        "def compute_loss_and_grad_gpu(logits_gpu, targets):",
+        "loss, grad_2d = gpu.cross_entropy(logits_2d, targets_gpu)",
+        "if use_packing:",
+        "grad_scale = 1.0 / accum_steps if accum_steps > 1 else 1.0",
+        "# grad_logits is multiplied by grad_scale below; the LM-head backward's",
+        "# FP16 cast scale has to include it (model/gpt_gpu.py _lm_head_grad_scale).",
+        "model.grad_accum_steps = accum_steps",
+        "doc_ids=doc_ids_gpu)",
+        "loss, grad_logits = compute_loss_and_grad_gpu(logits, flat_target)",
+        "",
+        "# Scale gradients for accumulation (average over micro-batches)",
+        "if accum_steps > 1:",
+        "gpu.scale(grad_logits, grad_scale)",
+    ]
+    # Compared as sorted lists (2026-12-23): difflib pairs the removed blank line with
+    # whichever blank line is nearest, so its position in the list moves when unrelated
+    # lines are added close by. The set of removed lines is what is pinned.
+    check(sorted(removed) == sorted(expected_removed),
+          "trainer: only the pinned lines changed (%r)" % removed)
+    for repl in ("def compute_loss_and_grad_gpu(logits_gpu, targets, n_valid=None):",
+                 "loss, grad_2d = gpu.cross_entropy(logits_2d, targets_gpu, n_valid=n_valid)",
+                 "doc_ids=doc_ids_gpu, pos_ids=pos_ids_gpu)",
+                 "loss, grad_logits = compute_loss_and_grad_gpu(logits, flat_target, n_valid)"):
+        check(repl in added, "trainer: replacement line present: " + repl)
     check("elif use_packing:" in added and "if args.pack_docs:" in added, "trainer: opt-in branch")
     check(any('"--pack_docs", action="store_true"' in a for a in added), "trainer: flag default off")
 

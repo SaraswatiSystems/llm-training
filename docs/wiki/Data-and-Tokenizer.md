@@ -126,7 +126,7 @@ python training/train_gpt2_gpu.py --token_file data/wikipedia/wikipedia_en.token
 
 The script downloads the full English dump (tens of GB), extracts the articles, and tokenizes them with the tokenizer at `checkpoints/gpt2_gpu/tokenizer.json`. Run the quick start once first to create that tokenizer. `--max_articles N` limits the run for a trial.
 
-This script was not re-run for release 1.0.0.
+This script was not re-run for any release since.
 
 ## Where next
 

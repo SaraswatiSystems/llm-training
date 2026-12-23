@@ -8,6 +8,7 @@
 - [Checkpoints and Generation](Checkpoints-and-Generation.md)
 - [Model Architecture](Model-Architecture.md)
 - [Memory and Precision](Memory-and-Precision.md)
+- [Six FP16 Gradient Bugs](Gradient-Bugs.md)
 - [Python API](Python-API.md)
 - [Performance](Performance.md)
 - [Tests and Troubleshooting](Tests-and-Troubleshooting.md)
