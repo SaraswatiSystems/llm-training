@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.1
+
+2026-12-23. Bug-fix release for `--carry_grad_scale`. Normal training is unchanged.
+
+### Fixed
+- **Mixed micro-batch sizes with `--carry_grad_scale`.** With the option on, micro-batches of different sizes (batch size times context length) inside one accumulation window gave a wrong accumulated gradient: they were summed at different scales and the sum was divided by the scale of the last one only. The trainer never does this, because every micro-batch of a run has the same size; the fault was found by a differential probe that calls the model directly. The backward pass now raises a `ValueError` in this case.
+
+### Added
+- `end_grad_window()` on the model closes the accumulation window, so the next backward pass may use another size. `zero_grad()` and the trainer call it. Code that zeroes the gradient buffers itself and then changes the batch size or the context length must call it.
+- Test: `test_carry_window_guard.py`.
+
+### Changed
+- `test_grad_accum_equivalence.py` closes the window where it zeroes gradients itself.
+
 ## 1.1.0
 
 Gradient accumulation now works at full precision, an option removes the remaining FP16 gradient underflow, and a resumed run can continue through the data where it stopped. The default training path computes the same gradients as 1.0.1 at the same speed.

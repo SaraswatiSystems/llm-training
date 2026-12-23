@@ -12,9 +12,9 @@ Read the documentation at **[saraswatisystems.github.io/llm-training](https://sa
 
 The same pages are in this repository under [docs/wiki](docs/wiki/index.md).
 
-## Trained models
+## Models
 
-Three models trained with this code on English Wikipedia (context 1024, vocabulary 8,192) are on Hugging Face:
+Five models are public on Hugging Face under [saraswatisystems](https://huggingface.co/saraswatisystems). Three were trained with this code on English Wikipedia (context 1024, vocabulary 8,192):
 
 | Model | Parameters | Training | Validation loss (nats per token) |
 |---|---|---|---|
@@ -23,6 +23,11 @@ Three models trained with this code on English Wikipedia (context 1024, vocabula
 | [gpt2-small-wiki-1024](https://huggingface.co/saraswatisystems/gpt2-small-wiki-1024) | 92M | 10,000 steps | 3.4849 ± 0.0023 |
 
 Each is one seed, scored on about 2,000 batches spread over the validation split with `scripts/eval_full_val.py`. They were trained with version 1.0.1 of this code (the last 50,000 steps of the Large model with version 1.1.0, using gradient accumulation); version 1.0.0 has gradient bugs that 1.0.1 fixes (see [CHANGELOG.md](CHANGELOG.md)). `scripts/hf_release/` converts a checkpoint to `safetensors`.
+
+Two are 4-bit quantised builds of Qwen2.5-Coder (Apache-2.0). They were made with a separate quantiser that is not part of this repository and is not released:
+
+- [Qwen2.5-Coder-1.5B-Instruct-AWQ-GPTQ](https://huggingface.co/saraswatisystems/Qwen2.5-Coder-1.5B-Instruct-AWQ-GPTQ): 4-bit build of Qwen2.5-Coder-1.5B-Instruct.
+- [Qwen2.5-Coder-7B-Instruct-AWQ-GPTQ](https://huggingface.co/saraswatisystems/Qwen2.5-Coder-7B-Instruct-AWQ-GPTQ): 4-bit build of Qwen2.5-Coder-7B-Instruct.
 
 ## What it is, and what it is not
 
@@ -216,6 +221,7 @@ python tests/test_data_skip_tokens.py              # CPU only; needs a git check
 python tests/test_grad_prescale.py                 # optimizer gradient pre-scale (1.1.0)
 python tests/test_ce_ignore_index.py               # masked targets in the loss (1.1.0)
 python tests/test_packed_positions.py              # per-document positions (1.1.0)
+python tests/test_carry_window_guard.py            # --carry_grad_scale refuses mixed micro-batch sizes (1.1.1)
 python tests/test_hf_release_gpt2.py               # converter; needs safetensors and tokenizers
 python tests/test_bf16_moments.py
 python tests/test_oom_fails_loud.py

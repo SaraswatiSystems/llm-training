@@ -8,7 +8,7 @@ description: Guides, cheat sheet and practice labs
 company_url: https://saraswatisystems.com
 repo_url: https://github.com/SaraswatiSystems/llm-training
 models_url: https://huggingface.co/saraswatisystems
-release_url: https://github.com/SaraswatiSystems/llm-training/releases/tag/v1.1.0
+release_url: https://github.com/SaraswatiSystems/llm-training/releases/tag/v1.1.1
 markdown: kramdown
 kramdown:
   input: GFM

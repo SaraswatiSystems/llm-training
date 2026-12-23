@@ -8,9 +8,9 @@
 - Learning how training works, by reading and changing a complete trainer: every forward pass, backward pass and kernel is in the repository.
 - Experiments on the training step itself: precision, memory, kernel fusion, the optimizer.
 
-Release 1.1.0 is the training stack only. Check the limits below against your needs before you plan a long run.
+Release 1.1.1 is the training stack only. Check the limits below against your needs before you plan a long run.
 
-## Known limitations in 1.1.0
+## Known limitations in 1.1.1
 
 | Area | Limitation |
 |---|---|

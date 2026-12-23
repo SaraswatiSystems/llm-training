@@ -4,7 +4,7 @@
 
 ## Requirements
 
-- Linux and an NVIDIA GPU with FP16 tensor cores. Release 1.1.0 was developed and tested on an RTX 3090.
+- Linux and an NVIDIA GPU with FP16 tensor cores. Release 1.1.1 was developed and tested on an RTX 3090.
 - The CUDA Toolkit (`nvcc` and cuBLAS). Developed with CUDA 12.0.
 - `gcc` with OpenMP, for the CPU helpers and the fast tokenizer.
 - Python 3.10 or newer, and NumPy.

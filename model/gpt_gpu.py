@@ -733,6 +733,9 @@ class GPTGpu:
         # about one valid target.
         self.carry_loss_scale = False
         self.loss_scale = 1.0     # set by backward(); 1.0 unless carry_loss_scale
+        # Scale of the first carry backward since the gradients were last
+        # zeroed (None = no open accumulation window). See end_grad_window().
+        self._carry_window_scale = None
 
     def _lm_head_grad_scale(self, B, S):
         """Power-of-two scale for the FP16 cast of grad_logits in the LM-head
@@ -821,6 +824,19 @@ class GPTGpu:
             # scale: the head GEMMs then cast it as-is (scale 1.0), and the bias,
             # dWte, dX and everything downstream carry loss_scale. grad_logits is
             # modified in place; the caller frees it after backward.
+            # The accumulate kernels add head_scale * gradient into the
+            # persistent buffers and the caller divides the sum by one scale,
+            # so every backward of one accumulation window must use the same.
+            if self._carry_window_scale is None:
+                self._carry_window_scale = head_scale
+            elif self._carry_window_scale != head_scale:
+                raise ValueError(
+                    "carry_loss_scale: this backward has gradient scale %g (B=%d, S=%d) "
+                    "but the open accumulation window started with scale %g; mixed "
+                    "micro-batch sizes are not supported with the carry scale in one "
+                    "accumulation window (zero the gradients with zero_grad(), or call "
+                    "end_grad_window() after an optimizer step, before changing B*S)"
+                    % (head_scale, B, S, self._carry_window_scale))
             gpu.scale(grad_2d, head_scale)
             self.loss_scale = head_scale
             head_scale = 1.0
@@ -1083,9 +1099,17 @@ class GPTGpu:
             ffn.W1_fp16.update_from_fp32(ffn.W1)
             ffn.W2_fp16.update_from_fp32(ffn.W2)
 
+    def end_grad_window(self):
+        """Close the accumulation window of carry_loss_scale: the next carry
+        backward may use a different scale (a different B*S). Call it whenever
+        the gradient buffers were zeroed by something other than zero_grad(),
+        e.g. the fused optimizer step. No GPU work."""
+        self._carry_window_scale = None
+
     def zero_grad(self):
         for param, grad in self.parameters():
             grad.zero_()
+        self.end_grad_window()
 
     def count_parameters(self):
         total = 0

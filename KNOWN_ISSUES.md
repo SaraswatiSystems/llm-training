@@ -1,4 +1,4 @@
-# Known issues and limits, version 1.1.0
+# Known issues and limits, version 1.1.1
 
 Dated 2026-12-23. "Untested" means nobody has run it; it does not mean it is known to fail.
 
@@ -28,7 +28,7 @@ Dated 2026-12-23. "Untested" means nobody has run it; it does not mean it is kno
 
 - **Trainer defaults do not suit Medium and Large.** The defaults are learning rate 3e-4 and 50 warm-up steps. Use the recipes in the README. For Small, 1.5e-4 is better than the default 3e-4.
 - **FP16 gradient error grows with the number of tokens in one backward pass** on the default path: on Large, about 1.8% at 2,048 tokens and 4.3% at 4,096 (against a high-precision reference). `--carry_grad_scale` removes this (0.11% at 4,096 tokens) at 0.6% to 1.0% step time; it is off by default because paired Small runs showed no difference in validation loss, and no long run has used it yet.
-- **`--carry_grad_scale` assumes every micro-batch of an update has the same batch size and context length.** The trainer always does this. Code that calls the model directly and accumulates micro-batches of different sizes with `carry_loss_scale` on gets a wrongly scaled gradient, because the scale of the last micro-batch is applied to all of them.
+- **`--carry_grad_scale` needs every micro-batch of an update to have the same batch size and context length.** The trainer always does this. Since 1.1.1, micro-batches of different sizes in one accumulation window are refused with a `ValueError`. Code that zeroes the gradients itself (not through `zero_grad()` or the trainer) and then changes the batch size or the context length must call `end_grad_window()` on the model first.
 - **Gradient accumulation (`--accum_steps` above 1)** is fixed in 1.1.0: the accumulated gradient has the error of one micro-batch (1.8% for 4 micro-batches of 2 sequences on Large at context 1024, without `--carry_grad_scale`). One 50,000-update run has used it. Keep the micro-batch at about 2,048 tokens on the default path.
 - **`--fp16_mv`** (optimizer state in FP16) makes training diverge. Do not use it. **`--bf16_mv`** (optimizer state in the BF16 format) matched FP32 over 300 steps on Large and saves 2.9 GB, but its only long run was the one that stalled before the gradient fixes, and it has not been repeated since. The released models did not use it.
 - The alternative matrix-multiply backend named `cutlass` in `gpu_array.py` is optional and was not tested for this release. It needs CUTLASS cloned under `cuda/third_party/` (see THIRD_PARTY_NOTICES.md). The default backend (cuBLAS) is the one that was tested.
@@ -69,4 +69,4 @@ Separately, when the trainer finds end-of-document tokens (id 3) in the first 10
 
 ## Not in this release
 
-Inference serving, quantisation and anything for models other than GPT-2 are separate work and are not part of version 1.1.0.
+Inference serving, quantisation and anything for models other than GPT-2 are separate work and are not part of version 1.1.1.

@@ -880,6 +880,8 @@ def main():
         # A NaN/Inf grad norm is never a normal step: see guarded_optimizer_step.
         grad_norm, step_skipped, nonfinite_applied = guarded_optimizer_step(
             optimizer, step, args.grad_skip, args.warmup_steps)
+        # Both outcomes (update applied, or skipped) left the gradients zeroed.
+        model.end_grad_window()
 
         gpu.sync()
 

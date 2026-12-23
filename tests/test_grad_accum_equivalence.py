@@ -258,8 +258,7 @@ def accumulate(model, ins, tgs, micro_B, probe=None, gain=1.0, opt=None, body_on
 
 def zero_grads(model):
     from gpu_array import gpu
-    for _p, g in model.parameters():
-        g.zero_()
+    model.zero_grad()     # also closes the carry-scale accumulation window
     gpu.sync()
 
 
@@ -560,6 +559,7 @@ def reset_state(model, opt, params0):
         tmp.free()
         g.zero_()
     model.update_fp16_weights()
+    model.end_grad_window()
     for m in opt.m:
         m.zero_()
     for v in opt.v:
@@ -580,6 +580,7 @@ def run_update(model, opt, ins, tgs, micro_B, step, lr, grad_skip, warmup_steps,
         for _p, g in opt.param_groups:
             gpu.scale(g, 1.0 / gain)
     grad_norm, skipped, nonfinite = guarded_optimizer_step(opt, step, grad_skip, warmup_steps)
+    model.end_grad_window()
     gpu.sync()
     if guard is not None:
         guard.record(step, grad_norm, skipped, nonfinite)
