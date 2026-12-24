@@ -511,6 +511,37 @@ class DocPackedStreamingDataLoader:
     5-tuple (inputs, targets, doc_ids, pos_ids, n_valid), n_valid = number of
     targets >= 0 in the batch. iter_with_meta() then also carries the -1
     targets and meta["n_valid"]. Default (False): targets untouched, 3-tuple.
+
+    Row shuffle buffer (2026-12-23).
+    Consecutive rows of the stream belong to the same few documents, so a
+    batch of B consecutive rows holds few documents (Wikipedia, S=1024, B=16:
+    median 4, against 16 for the unpacked loader's shuffled windows) and its
+    gradient is correlated. With shuffle=True and shuffle_batches=K >= 2 the
+    rows go through a pool: when the pool holds K*B rows it is shuffled and
+    batches are cut from it until K//2 batches remain; at the end of the pass
+    the rest is shuffled and emitted. Every row keeps its own targets,
+    doc_ids, pos_ids, mask and valid-target count; n_valid is summed over the
+    rows of the assembled batch.
+      * The rows of a pass are exactly the rows of the contiguous order, each
+        once: the same number of batches, and the rows dropped from the
+        incomplete last batch are the same ones (the last rows of the stream).
+      * shuffle_batches 0 or 1, or shuffle=False (validation): no pool, the
+        contiguous order of before, batch for batch.
+      * Deterministic for a given seed. The pool has its own
+        random.Random, so with a seed the document stream is the same for
+        every shuffle_batches. With seed=None the pool RNG is seeded by one
+        draw from the global RNG at the start of each pass (the trainer's
+        --seed seeds the global RNG; that draw moves the document order
+        relative to shuffle_batches=0).
+      * Memory: at most K*B rows, each 5 int32 arrays of S (inputs, targets,
+        doc_ids, pos_ids, mask): K=64, B=16, S=1024 -> 1,048,576 ints per
+        array, ~21 MB in total. The first batch of a pass comes after K*B rows
+        have been read.
+      * A fresh iter() starts a new pass at the start of the split (nothing
+        is carried between passes); the RNGs go on, so pass 2 has another
+        order. A new process with the same seed repeats pass 1 exactly, which
+        is what a --resume run gets: it re-reads the stream from its start,
+        it does not continue where the checkpoint stopped.
     """
 
     IGNORE_TARGET = -1
@@ -518,14 +549,20 @@ class DocPackedStreamingDataLoader:
     EOS_ID = 3
 
     def __init__(self, dataset, batch_size, seq_len, shuffle=False, seed=None,
-                 eos_id=None, model_inputs=False):
+                 eos_id=None, model_inputs=False, shuffle_batches=64):
+        if shuffle_batches < 0:
+            raise ValueError(f"shuffle_batches {shuffle_batches} is negative.")
         self.model_inputs = model_inputs
+        self.shuffle_batches = shuffle_batches
         self.dataset = dataset
         self.batch_size = batch_size
         self.seq_len = seq_len
         self.shuffle = shuffle
         self.eos_id = self.EOS_ID if eos_id is None else eos_id
         self._rng = random.Random(seed) if seed is not None else random
+        # Row pool RNG: private, so the document stream does not depend on shuffle_batches.
+        self._row_rng = (random.Random("pack-rows:%d" % seed)
+                         if seed is not None else None)
 
     def __len__(self):
         total_tokens = self.dataset.total_tokens
@@ -571,12 +608,11 @@ class DocPackedStreamingDataLoader:
         if len(carry):
             yield carry, not mid_doc
 
-    def iter_with_meta(self):
+    def _iter_rows(self):
+        """Yield the rows of the stream in order, one tuple per row:
+        (inputs, targets, doc_ids, doc_starts, continues, pos_ids, target_mask,
+        n_valid), n_valid = targets >= 0 in the row (0 unless model_inputs)."""
         S = self.seq_len
-        B = self.batch_size
-        inputs, targets, doc_ids = [], [], []
-        m_starts, m_cont, m_pos, m_mask = [], [], [], []
-        n_valid = 0
 
         buf = _arr.array('i')    # pending token stream
         starts = []              # buffer indices where a document starts (ascending)
@@ -611,8 +647,9 @@ class DocPackedStreamingDataLoader:
                 if next_row_starts_doc:
                     mask[S - 1] = 0
 
-                inputs.append(buf[off:off + S])
+                inp = buf[off:off + S]
                 tgt = buf[off + 1:off + S + 1]
+                n_valid = 0
                 if self.model_inputs:
                     n_ignored = 0
                     for st in row_starts:
@@ -621,30 +658,58 @@ class DocPackedStreamingDataLoader:
                     if next_row_starts_doc:
                         tgt[S - 1] = self.IGNORE_TARGET
                         n_ignored += 1
-                    n_valid += S - n_ignored
-                targets.append(tgt)
-                doc_ids.append(dids)
-                m_starts.append(row_starts)
-                m_cont.append(cont)
-                m_pos.append(pos)
-                m_mask.append(mask)
+                    n_valid = S - n_ignored
                 off += S
-
-                if len(inputs) == B:
-                    meta = {"doc_starts": m_starts, "continues": m_cont,
-                            "pos_ids": m_pos, "target_mask": m_mask}
-                    if self.model_inputs:
-                        meta["n_valid"] = n_valid
-                    yield (inputs, targets, doc_ids, meta)
-                    inputs, targets, doc_ids = [], [], []
-                    m_starts, m_cont, m_pos, m_mask = [], [], [], []
-                    n_valid = 0
+                yield (inp, tgt, dids, row_starts, cont, pos, mask, n_valid)
 
             if off:
                 del buf[:off]
                 starts = [s - off for s in starts[si:]]
                 si = 0
                 off = 0
+
+    def _batch(self, rows):
+        meta = {"doc_starts": [r[3] for r in rows], "continues": [r[4] for r in rows],
+                "pos_ids": [r[5] for r in rows], "target_mask": [r[6] for r in rows]}
+        if self.model_inputs:
+            meta["n_valid"] = sum(r[7] for r in rows)
+        return ([r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows], meta)
+
+    def iter_with_meta(self):
+        B = self.batch_size
+        K = self.shuffle_batches
+        if not self.shuffle or K < 2:
+            # Contiguous order: batch k is rows k*B .. k*B+B-1 of the stream.
+            rows = []
+            for row in self._iter_rows():
+                rows.append(row)
+                if len(rows) == B:
+                    yield self._batch(rows)
+                    rows = []
+            return
+
+        rng = self._row_rng
+        if rng is None:
+            rng = random.Random(self._rng.getrandbits(64))
+        keep = (K // 2) * B          # rows left in the pool after a refill is cut
+        pool = []
+        for row in self._iter_rows():
+            pool.append(row)
+            if len(pool) == K * B:
+                rng.shuffle(pool)
+                while len(pool) > keep:
+                    yield self._batch(pool[-B:])
+                    del pool[-B:]
+        # End of the pass. The pool size was a multiple of B after every cut, so
+        # the rows of the incomplete last batch are the last len(pool) % B rows
+        # appended: drop them, as the contiguous order does.
+        tail = len(pool) % B
+        if tail:
+            del pool[-tail:]
+        rng.shuffle(pool)
+        while pool:
+            yield self._batch(pool[-B:])
+            del pool[-B:]
 
     def __iter__(self):
         for inputs, targets, doc_ids, meta in self.iter_with_meta():
@@ -657,7 +722,7 @@ class DocPackedStreamingDataLoader:
 def create_doc_packed_streaming_dataloaders(token_file_path, seq_len, batch_size,
                                             chunk_size=100_000, train_split=0.9,
                                             seed=None, pack_val=False,
-                                            model_inputs=False):
+                                            model_inputs=False, shuffle_batches=64):
     """Train loader = DocPackedStreamingDataLoader over exactly the train range
     of create_streaming_dataloaders. Val loader = the UNPACKED loader of
     create_streaming_dataloaders unless pack_val, so validation loss stays
@@ -667,6 +732,9 @@ def create_doc_packed_streaming_dataloaders(token_file_path, seq_len, batch_size
     boundaries plus per-document pos_ids and n_valid (see the class). A packed
     val loader stays a plain 3-tuple loader.
 
+    shuffle_batches: row shuffle pool of the TRAIN loader, in batches (see the
+    class; 0 or 1 = contiguous batches). A packed val loader is never shuffled.
+
     Returns:
         (train_loader, val_loader)
     """
@@ -675,7 +743,7 @@ def create_doc_packed_streaming_dataloaders(token_file_path, seq_len, batch_size
         chunk_size=chunk_size, train_split=train_split)
     train_loader = DocPackedStreamingDataLoader(
         plain_train.dataset, batch_size, seq_len, shuffle=True, seed=seed,
-        model_inputs=model_inputs)
+        model_inputs=model_inputs, shuffle_batches=shuffle_batches)
     if pack_val:
         val_loader = DocPackedStreamingDataLoader(
             plain_val.dataset, batch_size, seq_len, shuffle=False)

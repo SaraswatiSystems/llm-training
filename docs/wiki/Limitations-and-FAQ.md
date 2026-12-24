@@ -8,9 +8,9 @@
 - Learning how training works, by reading and changing a complete trainer: every forward pass, backward pass and kernel is in the repository.
 - Experiments on the training step itself: precision, memory, kernel fusion, the optimizer.
 
-Release 1.1.1 is the training stack only. Check the limits below against your needs before you plan a long run.
+Release 1.1.2 is the training stack only. Check the limits below against your needs before you plan a long run.
 
-## Known limitations in 1.1.1
+## Known limitations in 1.1.2
 
 | Area | Limitation |
 |---|---|
@@ -23,7 +23,7 @@ Release 1.1.1 is the training stack only. Check the limits below against your ne
 | Reproducibility | Runs are not bit-reproducible, even with `--seed`. `--seed` fixes the weight initialization and the data order |
 | Results | Every published result is from one seed. Training results from before the 1.0.1 gradient fixes used wrong gradients and should not be used |
 | Gradient precision | On the default path FP16 gradient error grows with the tokens in one backward pass (on Large about 1.8% at 2,048 tokens, 4.3% at 4,096). `--carry_grad_scale` removes it (0.11%) at 0.6-1.0% step time. Gradient accumulation is fixed in 1.1.0: keep the micro-batch near 2,048 tokens, or add `--carry_grad_scale` |
-| Document packing | `--pack_docs` is incomplete and no model has been trained with it. Do not use it for real runs |
+| Document packing | `--pack_docs` is off by default. Its loader was fixed in 1.1.2 (rows shuffled across batches), but packing is not yet shown to beat the unpacked loader and no published model has been trained with it |
 | `--bf16_mv` | Matched FP32 over 300 steps on Small, Medium and Large. No long run since the gradient fixes; the released models did not use it |
 | `--fp16_mv` | Can diverge. Kept only to reproduce that result |
 | Global switches | The precision and attention switches are module-level variables, so two differently configured models cannot share one process |

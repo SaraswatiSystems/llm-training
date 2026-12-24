@@ -132,7 +132,7 @@ The last run saw twice the training tokens (819.2M against 409.6M), so its gain 
 - **The stable run changed more than the fixes.** It used FP32 optimizer moments and a skip threshold of 100; the stalled run used BF16 moments and 10. The fixes are sufficient there, not shown necessary one by one.
 - **Shared-code references.** The tables for fixes 5 and 6 use the gain reference.
 - **About 0.1% error remains** on Large with `--carry_grad_scale`. Its source is not identified.
-- **Packed training is not validated.** `--pack_docs` is off by default. In short tests with 50 warm-up steps it stopped on the stall guard in 2 of 4 seeds.
+- **Packing is not adopted.** `--pack_docs` is off by default. In short tests with 50 warm-up steps it stopped on the stall guard in 2 of 4 seeds; those tests used the consecutive-row loader that 1.1.2 replaced and have not been repeated.
 - **Carry is opt-in.** The default path still has the block-level underflow at large tokens per update.
 - **No matched quality comparison** of all fixes together. The only A/B covers fix 3 alone, on 20 validation batches.
 

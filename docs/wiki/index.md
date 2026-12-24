@@ -4,7 +4,7 @@ The LLM Training Framework trains GPT-2 from scratch on one NVIDIA GPU, with no 
 
 This wiki teaches it in three ways: **read** the guides, **copy** the examples (the commands and Python examples here were run against release 1.0.0 on an RTX 3090; they were not all re-run for later releases), and **practise** with the labs.
 
-> Release 1.1.1 is the training stack only, developed and tested on one GPU model, the RTX 3090. Read [Limitations and FAQ](Limitations-and-FAQ.md) before you plan a long run.
+> Release 1.1.2 is the training stack only, developed and tested on one GPU model, the RTX 3090. Read [Limitations and FAQ](Limitations-and-FAQ.md) before you plan a long run.
 >
 > **Do not use 1.0.0.** Version 1.0.0 has four gradient bugs, fixed in 1.0.1; see the [CHANGELOG](https://github.com/SaraswatiSystems/llm-training/blob/main/CHANGELOG.md). Three models trained with this code are on [Hugging Face](https://huggingface.co/saraswatisystems).
 

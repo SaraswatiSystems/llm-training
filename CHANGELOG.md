@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.1.2
+
+2026-12-23. Fix for the document-packing loader (`--pack_docs`), and a new evaluation script. Training without `--pack_docs` is unchanged.
+
+### Fixed
+- **Packed batches held consecutive rows.** With `--pack_docs` each batch was filled with consecutive rows of the document stream, so a batch held only a few documents: on Wikipedia at context 1024 and batch 16 the median was 4 documents per batch, and its gradient was correlated. On GPT-2 Small at context 1024 this cost about 0.5 nats of validation loss at 3,000 steps against the unpacked loader. Packed rows now go through a shuffle pool of 64 batches before batches are cut from it (median 18 documents per batch). With the pool the difference fell to +0.018 and -0.042 nats on two seeds (3,000 steps each), so packed and unpacked are level in that short test. In a longer test (10,000 steps, three paired seeds, equal tokens) packed training was worse on ordinary unpacked validation text by 0.028 nats on average (0.014 to 0.046 by seed) and better by about 0.037 nats on packed validation text, so packing stays off by default and is not recommended unless the model will also be used on packed input. Every row keeps its own targets, document ids, positions and mask, and one pass still holds exactly the same rows.
+
+### Added
+- `--pack_shuffle_batches N` (default 64; only with `--pack_docs`). Size of the row shuffle pool in batches; 0 or 1 gives the consecutive batches of 1.1.1. The pool needs about 21 MB at batch 16 and context 1024. Packed validation is never shuffled.
+- `scripts/eval_downstream.py`. Scores a checkpoint on the held-out validation split beyond validation loss: last-word prediction on passages cut from the held-out text (built in the style of LAMBADA, but it is not that benchmark and is not comparable with published LAMBADA numbers), top-1 and top-5 next-token accuracy, and text samples from a fixed list of prompts. It needs the GPU.
+- Test: `test_eval_downstream.py` (CPU only). `test_doc_packing_loader.py` covers the pool and compares the loader with the one in the `v1.1.1` tag.
+
+### Not changed
+- `--pack_docs` stays off by default. In the 10,000-step comparison above, packing was worse than the unpacked loader on ordinary validation text.
+- `--resume` with `--pack_docs` restarts the packed stream at the start of the training split (in the same order as the first run when `--seed` is the same).
+
 ## 1.1.1
 
 2026-12-23. Bug-fix release for `--carry_grad_scale`. Normal training is unchanged.

@@ -1,4 +1,4 @@
-# Known issues and limits, version 1.1.1
+# Known issues and limits, version 1.1.2
 
 Dated 2026-12-23. "Untested" means nobody has run it; it does not mean it is known to fail.
 
@@ -38,11 +38,13 @@ Dated 2026-12-23. "Untested" means nobody has run it; it does not mean it is kno
 
 ## Document packing (`--pack_docs`)
 
-Document packing puts several short documents into one training sequence and stops attention from crossing document boundaries. It is off by default and incomplete:
+Document packing puts several short documents into one training sequence and stops attention from crossing document boundaries. It is off by default and not yet adopted:
 
 - Since 1.1.0 position numbers restart at each document and masked targets are left out of the loss.
-- `--resume` restarts the data stream from the beginning unless `--data_skip_tokens` is given; `--data_skip_tokens` is refused with packing.
-- Packed training is not validated. Short test runs with 50 warm-up steps stopped on the stall guard in 2 of 4 seeds; a 200-step test reached validation loss 7.32 against 6.82 without packing (one seed each). No model has been trained with it; do not use it for real runs.
+- Up to 1.1.1 a packed batch was made of consecutive rows of the document stream and held few documents (median 4 at context 1024, batch 16, on Wikipedia), which cost about 0.5 nats of validation loss at 3,000 steps on Small. Since 1.1.2 rows are shuffled across a pool of batches (`--pack_shuffle_batches`, default 64); with it the difference fell to +0.018 and -0.042 nats on two seeds of 3,000 steps on Small at context 1024. Over 10,000 steps and three paired seeds, packed training was 0.028 nats worse on unpacked validation text (0.014 to 0.046 by seed) and about 0.037 nats better on packed validation text; `--pack_docs` stays off by default.
+- Packing is not better than the unpacked loader in the one configuration compared (Small at context 1024, three paired seeds, 10,000 steps). Other model sizes and longer runs have not been compared. No published model has been trained with it.
+- The earlier short tests (stall guard stops in 2 of 4 seeds with 50 warm-up steps; a 200-step test at 7.32 against 6.82 without packing) were made with the consecutive-row loader and have not been repeated with the fixed one.
+- With `--pack_docs`, `--resume` restarts the packed stream at the start of the training split, in the same order as the first run when `--seed` is the same; it does not continue where the checkpoint stopped. `--data_skip_tokens` is refused with packing.
 
 Separately, when the trainer finds end-of-document tokens (id 3) in the first 10,000 tokens of a token file, it switches to an older packing loader on its own. The released models were trained on a token file without such markers, so that loader was not used for them.
 
@@ -57,10 +59,11 @@ Separately, when the trainer finds end-of-document tokens (id 3) in the first 10
 
 - `make -f cuda/Makefile.cuda` with no target also builds the optional CUTLASS libraries, which need CUTLASS cloned under `cuda/third_party/`. Build with the named targets `tensor_ops_cuda.so tensor_ops_precision.so`.
 - The compiler prints warnings when building the kernels.
-- `tests/test_doc_packing_loader.py` skips one comparison that needs the project's private git history. `tests/test_data_skip_tokens.py` compares the loader with the one in the `v1.0.1` tag, so it needs a git checkout with tags; from an archive download it prints SKIP.
+- `tests/test_doc_packing_loader.py` skips one comparison that needs the project's private git history, compares the loader with the one in the `v1.1.1` tag, and skips its document-count check without a tokenized Wikipedia file at `data/wikipedia/wikipedia_en.tokens`. `tests/test_data_skip_tokens.py` compares the loader with the one in the `v1.0.1` tag. Both need a git checkout with tags; from an archive download they print SKIP for those comparisons.
 - `tests/test_grad_accum_equivalence.py` is a measurement harness: it needs a tokenized Wikipedia file (at `data/wikipedia/wikipedia_en.tokens`, or set `TOKEN_FILE`) and, for the Large figures, a trained checkpoint.
 - `tests/test_hf_release_gpt2.py` skips its tokenizer checks and its real-checkpoint part when no trained checkpoint is present, and skips its PyTorch checks without PyTorch 2.6 or later and transformers.
 - `scripts/eval_full_val.py` has presets whose default checkpoint paths are the directories used on the development machine. Pass `--checkpoint` and `--token_file` explicitly. It writes its result into a `logs/` directory. It was not re-run from the exported tree for this release.
+- `scripts/eval_downstream.py` uses the same presets plus one more, with the same caveat: pass `--checkpoint` and `--token_file` explicitly. It needs the GPU and was not re-run from the exported tree for this release.
 
 ## Checkpoints
 
@@ -69,4 +72,4 @@ Separately, when the trainer finds end-of-document tokens (id 3) in the first 10
 
 ## Not in this release
 
-Inference serving, quantisation and anything for models other than GPT-2 are separate work and are not part of version 1.1.1.
+Inference serving, quantisation and anything for models other than GPT-2 are separate work and are not part of version 1.1.2.

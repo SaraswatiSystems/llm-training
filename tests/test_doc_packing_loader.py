@@ -19,6 +19,8 @@ from data import streaming_dataset as sd  # noqa: E402
 
 EOS = 3
 BASE_SHA = "725dc35"   # commit the default-path comparison is made against
+POOL_BASE_SHA = "v1.1.1"   # last release before the row shuffle pool (contiguous batches)
+REAL_TOKENS = os.path.join(ROOT, "data", "wikipedia", "wikipedia_en.tokens")
 
 _passed = 0
 _failed = 0
@@ -49,11 +51,14 @@ def make_stream(doc_lens, first=10):
     return toks
 
 
-def loader_for(tmp, toks, S, B=1, chunk=1000, shuffle=False, seed=None, name="t.tokens"):
+def loader_for(tmp, toks, S, B=1, chunk=1000, shuffle=False, seed=None, name="t.tokens",
+               pool=0, model_inputs=False):
+    """pool = shuffle_batches; 0 (contiguous batches) unless a test asks for the pool."""
     path = os.path.join(tmp, name)
     write_tokens(path, toks)
     ds = sd._OffsetStreamingDataset(path, S, min(chunk, len(toks)), 0, len(toks))
-    return sd.DocPackedStreamingDataLoader(ds, B, S, shuffle=shuffle, seed=seed)
+    return sd.DocPackedStreamingDataLoader(ds, B, S, shuffle=shuffle, seed=seed,
+                                           shuffle_batches=pool, model_inputs=model_inputs)
 
 
 def rows(loader):
@@ -348,10 +353,316 @@ def test_default_path_unchanged(tmp):
     check(any('"--pack_docs", action="store_true"' in a for a in added), "trainer: flag default off")
 
 
+def _old_module(sha):
+    src = subprocess.run(["git", "-C", ROOT, "show", sha + ":data/streaming_dataset.py"],
+                         capture_output=True, check=True, text=True).stdout
+    mod = types.ModuleType("old_streaming_dataset_" + sha)
+    exec(compile(src, "old_streaming_dataset_%s.py" % sha, "exec"), mod.__dict__)
+    return mod
+
+
+def _dump5(ld):
+    """Every batch of a model_inputs loader as plain python values."""
+    return [(tuple(map(tuple, b[0])), tuple(map(tuple, b[1])), tuple(map(tuple, b[2])),
+             tuple(map(tuple, b[3])), b[4]) for b in ld]
+
+
+def _row_key(r):
+    return tuple(r[0])
+
+
+def test_row_pool(tmp):
+    """Row shuffle pool."""
+    rng = random.Random(31)
+    S = 32
+    for B, K, n_docs, chunk in ((4, 8, 900, 3000), (4, 2, 900, 3000), (3, 5, 700, 997),
+                                (16, 64, 300, 3000), (4, 64, 2500, 5000), (1, 4, 200, 500),
+                                (5, 3, 40, 3000)):
+        tag = "pool B=%d K=%d" % (B, K)
+        toks = make_stream([rng.choice([1, 2, 5, 20, 31, 32, 33, 70, 150]) for _ in range(n_docs)])
+        mk = lambda pool, seed=4, mi=True: loader_for(
+            tmp, toks, S, B=B, chunk=chunk, shuffle=True, seed=seed, pool=pool, model_inputs=mi)
+        # Reference: the contiguous rows, with their metadata, keyed by the input row
+        # (every non-EOS token is unique and no row here is all EOS, so keys are unique).
+        ref_batches = list(mk(0).iter_with_meta())
+        ref = {}
+        for inp, tgt, dids, meta in ref_batches:
+            for b in range(B):
+                ref[tuple(inp[b])] = (list(tgt[b]), list(dids[b]), list(meta["doc_starts"][b]),
+                                      meta["continues"][b], list(meta["pos_ids"][b]),
+                                      list(meta["target_mask"][b]))
+        check(len(ref) == len(ref_batches) * B, tag + " reference row keys unique")
+        got_batches = list(mk(K).iter_with_meta())
+        check(len(got_batches) == len(ref_batches), tag + " same number of batches")
+        seen = []
+        for inp, tgt, dids, meta in got_batches:
+            check(len(inp) == B and len(tgt) == B and len(dids) == B
+                  and all(len(meta[k]) == B for k in
+                          ("doc_starts", "continues", "pos_ids", "target_mask")),
+                  tag + " batch has B rows of everything")
+            nv = 0
+            for b in range(B):
+                k = tuple(inp[b])
+                seen.append(k)
+                r = ref.get(k)
+                if r is None:
+                    check(False, tag + " row not in the contiguous pass")
+                    continue
+                check((list(tgt[b]), list(dids[b]), list(meta["doc_starts"][b]),
+                       meta["continues"][b], list(meta["pos_ids"][b]),
+                       list(meta["target_mask"][b])) == r, tag + " metadata travels with its row")
+                # Independent of the reference: targets are -1 exactly where the mask is 0.
+                check([t < 0 for t in tgt[b]] == [m == 0 for m in meta["target_mask"][b]],
+                      tag + " -1 targets match the row's mask")
+                check(all(isinstance(x, array.array) and x.typecode == 'i' and len(x) == S
+                          for x in (inp[b], tgt[b], dids[b], meta["pos_ids"][b])),
+                      tag + " rows are array('i', S)")
+                nv += sum(1 for t in tgt[b] if t >= 0)
+            check(meta["n_valid"] == nv, tag + " n_valid recomputed for the assembled batch")
+        check(len(seen) == len(set(seen)), tag + " no row twice")
+        check(set(seen) == set(ref), tag + " every row exactly once (same dropped tail)")
+        if len(ref_batches) > 2:
+            check([tuple(r) for b in got_batches for r in b[0]]
+                  != [tuple(r) for b in ref_batches for r in b[0]], tag + " order differs")
+        # Determinism, and the 5-tuple the trainer reads.
+        a = _dump5(mk(K))
+        check(a == _dump5(mk(K)) and len(a) == len(ref_batches), tag + " same seed -> identical")
+        check([(x[0], x[1], x[2], x[3]) for x in a]
+              == [(tuple(map(tuple, i)), tuple(map(tuple, t)), tuple(map(tuple, d)),
+                   tuple(map(tuple, m["pos_ids"]))) for i, t, d, m in got_batches]
+              and [x[4] for x in a] == [m["n_valid"] for _i, _t, _d, m in got_batches],
+              tag + " __iter__ = iter_with_meta")
+        if len(ref_batches) > 2:
+            check(a != _dump5(mk(K, seed=5)), tag + " other seed -> other order")
+        # 3-tuple mode (model_inputs=False): targets untouched, rows still aligned.
+        plain = list(mk(K, mi=False))
+        check(all(len(b) == 3 for b in plain), tag + " 3-tuple without model_inputs")
+        flat = {tuple(i): tuple(t) for b in plain for i, t in zip(b[0], b[1])}
+        pos_of = {}
+        n_rows = len(ref)
+        for i_rows, t_rows, _d, _m in mk(0, mi=False).iter_with_meta():
+            for i, t in zip(i_rows, t_rows):
+                pos_of[tuple(i)] = tuple(t)
+        check(flat == pos_of and len(flat) == n_rows, tag + " plain targets stay with their row")
+
+    # Pool 0 and 1, and shuffle=False with any pool, are the contiguous order.
+    toks = make_stream([rng.randint(1, 90) for _ in range(600)])
+    base = _dump5(loader_for(tmp, toks, S, B=4, chunk=2000, shuffle=True, seed=9, pool=0,
+                             model_inputs=True))
+    check(base == _dump5(loader_for(tmp, toks, S, B=4, chunk=2000, shuffle=True, seed=9, pool=1,
+                                    model_inputs=True)), "pool 1 = pool 0")
+    ns = _dump5(loader_for(tmp, toks, S, B=4, chunk=2000, shuffle=False, pool=64,
+                           model_inputs=True))
+    check(ns == _dump5(loader_for(tmp, toks, S, B=4, chunk=2000, shuffle=False, pool=0,
+                                  model_inputs=True))
+          and [t for b in ns for r in b[0] for t in r] == toks[:len(ns) * 4 * S],
+          "shuffle=False: pool ignored, rows in file order (packed validation)")
+    # Constructor default is the pool; a negative pool is refused.
+    path = os.path.join(tmp, "t.tokens")
+    ds = sd._OffsetStreamingDataset(path, S, 2000, 0, len(toks))
+    check(sd.DocPackedStreamingDataLoader(ds, 4, S).shuffle_batches == 64, "default pool 64")
+    try:
+        sd.DocPackedStreamingDataLoader(ds, 4, S, shuffle_batches=-1)
+        check(False, "negative pool refused")
+    except ValueError:
+        check(True, "negative pool refused")
+
+    # Seeded loader: private RNGs only; second pass differs, new loader repeats pass 1.
+    random.seed(77)
+    before = random.getstate()
+    ld = loader_for(tmp, toks, S, B=4, chunk=2000, shuffle=True, seed=9, pool=8, model_inputs=True)
+    p1, p2 = _dump5(ld), _dump5(ld)
+    check(random.getstate() == before, "seeded pool leaves the global RNG alone")
+    check(p1 != p2 and len(p1) == len(p2), "second pass: another order, same batch count")
+    check(sorted(r for b in p2 for r in b[0]) != [] and len({r for b in p2 for r in b[0]})
+          == len(p2) * 4, "second pass: no row twice")
+    ld2 = loader_for(tmp, toks, S, B=4, chunk=2000, shuffle=True, seed=9, pool=8,
+                     model_inputs=True)
+    check(_dump5(ld2) == p1, "new loader, same seed (a --resume process): pass 1 again")
+    # An abandoned pass leaves nothing behind: the next iter() is a whole pass.
+    ld3 = loader_for(tmp, toks, S, B=4, chunk=2000, shuffle=True, seed=9, pool=8,
+                     model_inputs=True)
+    it = iter(ld3)
+    next(it); next(it)
+    full = _dump5(ld3)
+    check(len(full) == len(p1) and len({r for b in full for r in b[0]}) == len(p1) * 4,
+          "pass after an abandoned pass is complete")
+    # seed=None: follows the global RNG (what the trainer's --seed seeds).
+    def run_none():
+        random.seed(5)
+        return _dump5(loader_for(tmp, toks, S, B=4, chunk=2000, shuffle=True, seed=None, pool=8,
+                                 model_inputs=True))
+    e = run_none()
+    check(e == run_none() and len(e) == len(p1), "seed=None pool follows the global RNG")
+    check(len({r for b in e for r in b[0]}) == len(e) * 4, "seed=None pool: no row twice")
+    # Memory bound: the pool never holds more than K*B rows.
+    K, B = 8, 4
+    ld4 = loader_for(tmp, toks, S, B=B, chunk=2000, shuffle=True, seed=9, pool=K,
+                     model_inputs=True)
+    produced = [0]
+    orig_rows = ld4._iter_rows
+    def counting():
+        for r in orig_rows():
+            produced[0] += 1
+            yield r
+    ld4._iter_rows = counting
+    worst = 0
+    for n_out, _b in enumerate(ld4.iter_with_meta(), 1):
+        worst = max(worst, produced[0] - (n_out - 1) * B)
+    check(0 < worst <= K * B, "pool holds at most K*B rows (max %d)" % worst)
+
+
+def test_pool_vs_previous_commit(tmp):
+    """Against the loader file of POOL_BASE_SHA (a release tag; skipped if the tag is absent): shuffle_batches=0 reproduces the packed
+    train order exactly, and the unpacked / auto-packed / validation loaders are
+    byte-identical (they are not touched by the pool)."""
+    try:
+        old = _old_module(POOL_BASE_SHA)
+    except Exception as e:   # no git / shallow clone
+        print("SKIP comparison with %s: %s" % (POOL_BASE_SHA, e))
+        return
+    rng = random.Random(41)
+    toks = make_stream([rng.randint(1, 200) for _ in range(1500)])
+    path = os.path.join(tmp, "pb.tokens")
+    write_tokens(path, toks)
+
+    def raw(loaders, passes=2):
+        """Bytes of every row of every batch (ints kept as they are)."""
+        out = []
+        for ld in loaders:
+            for _ in range(passes):
+                for b in ld:
+                    out.append(tuple(
+                        part if isinstance(part, int) else
+                        tuple(r.tobytes() if hasattr(r, "tobytes") else
+                              array.array('q', r).tobytes() for r in part)
+                        for part in b))
+        return out
+
+    for chunk in (5000, 10 ** 6):
+        for fn in ("create_streaming_dataloaders", "create_packed_streaming_dataloaders"):
+            random.seed(4321)
+            a = raw(getattr(old, fn)(path, 64, 4, chunk_size=chunk))
+            sa = random.getstate()
+            random.seed(4321)
+            b = raw(getattr(sd, fn)(path, 64, 4, chunk_size=chunk))
+            check(a == b and len(a) > 0,
+                  "%s chunk=%d byte-identical to %s" % (fn, chunk, POOL_BASE_SHA))
+            check(random.getstate() == sa, "%s chunk=%d same RNG use" % (fn, chunk))
+        # --data_skip_tokens path (unpacked only).
+        random.seed(99)
+        otr, _ = old.create_streaming_dataloaders(path, 64, 4, chunk_size=5000)
+        a = raw([old.skipped_stream_loader(otr, 3)], passes=1)
+        random.seed(99)
+        ntr, _ = sd.create_streaming_dataloaders(path, 64, 4, chunk_size=5000)
+        check(a == raw([sd.skipped_stream_loader(ntr, 3)], passes=1) and len(a) > 0,
+              "skipped_stream_loader byte-identical to " + POOL_BASE_SHA)
+        for mi in (False, True):
+            for seed in (1, None):
+                for pack_val in (False, True):
+                    tag = "doc-packed chunk=%d model_inputs=%s seed=%s pack_val=%s" % (
+                        chunk, mi, seed, pack_val)
+                    random.seed(8)
+                    a = raw(old.create_doc_packed_streaming_dataloaders(
+                        path, 64, 4, chunk_size=chunk, seed=seed, pack_val=pack_val,
+                        model_inputs=mi))
+                    sa = random.getstate()
+                    random.seed(8)
+                    b = raw(sd.create_doc_packed_streaming_dataloaders(
+                        path, 64, 4, chunk_size=chunk, seed=seed, pack_val=pack_val,
+                        model_inputs=mi, shuffle_batches=0))
+                    check(a == b and len(a) > 0, tag + ": pool 0 = old order, byte for byte")
+                    check(random.getstate() == sa, tag + ": pool 0 same RNG use")
+                    # Default pool: the VALIDATION loader is still byte-identical.
+                    random.seed(8)
+                    ov = raw([old.create_doc_packed_streaming_dataloaders(
+                        path, 64, 4, chunk_size=chunk, seed=seed, pack_val=pack_val,
+                        model_inputs=mi)[1]])
+                    random.seed(8)
+                    nv = raw([sd.create_doc_packed_streaming_dataloaders(
+                        path, 64, 4, chunk_size=chunk, seed=seed, pack_val=pack_val,
+                        model_inputs=mi)[1]])
+                    check(ov == nv and len(ov) > 0, tag + ": val loader untouched by the pool")
+    tr, _ = sd.create_doc_packed_streaming_dataloaders(path, 64, 4, seed=1)
+    check(tr.shuffle_batches == 64 and tr.shuffle, "factory default pool 64 on the train loader")
+    _t, pv = sd.create_doc_packed_streaming_dataloaders(path, 64, 4, seed=1, pack_val=True)
+    check(not pv.shuffle, "packed val loader is not shuffled")
+
+    # Trainer: the pool is wired by added lines only; training-step code is untouched.
+    old_tr = subprocess.run(["git", "-C", ROOT, "show", POOL_BASE_SHA + ":training/train_gpt2_gpu.py"],
+                            capture_output=True, check=True, text=True).stdout.splitlines()
+    new_tr = open(os.path.join(ROOT, "training", "train_gpt2_gpu.py")).read().splitlines()
+    import difflib
+    removed = [l for l in difflib.unified_diff(old_tr, new_tr, lineterm="", n=0)
+               if l.startswith("-") and not l.startswith("---")]
+    added = [l[1:].strip() for l in difflib.unified_diff(old_tr, new_tr, lineterm="", n=0)
+             if l.startswith("+") and not l.startswith("+++")]
+    check(removed == [], "trainer: no line removed since %s (%r)" % (POOL_BASE_SHA, removed))
+    check(all("pack_shuffle_batches" in a or "Packed row shuffle" in a or "sys.exit(2)" in a
+              or a.startswith(('"', 'f"', 'help="')) for a in added) and len(added) > 0,
+          "trainer: added lines are the flag, its check, its wiring and its print (%r)" % added)
+    check('parser.add_argument("--pack_shuffle_batches", type=int, default=64,' in added
+          and "shuffle_batches=args.pack_shuffle_batches," in added, "trainer: flag default 64, wired")
+
+
+def docs_per_batch(pool, n_batches, S=1024, B=16, seed=1):
+    """Distinct documents per batch on the real token file (trainer settings).
+    Returns None if the file is absent."""
+    if not os.path.exists(REAL_TOKENS):
+        return None
+    tr, _ = sd.create_doc_packed_streaming_dataloaders(
+        REAL_TOKENS, seq_len=S, batch_size=B, chunk_size=500_000, seed=seed,
+        model_inputs=True, shuffle_batches=pool)
+    # Global document index of every row: wrap the row generator (stream order).
+    gid = {}
+    orig_rows = tr._iter_rows
+    def tagging():
+        doc = -1
+        for r in orig_rows():
+            first = doc if r[4] else doc + 1          # r[4] = continues
+            doc = first + len(r[3])                   # r[3] = starts inside the row
+            gid[id(r[0])] = (first, doc)
+            yield r
+    tr._iter_rows = tagging
+    counts = []
+    keep = []                       # keeps rows alive so id() stays unique
+    for inp, _t, _d, _m in tr.iter_with_meta():
+        keep.append(inp)
+        docs = set()
+        for row in inp:
+            a, b = gid[id(row)]
+            docs.update(range(a, b + 1))
+        counts.append(len(docs))
+        if len(counts) == n_batches:
+            break
+    return counts
+
+
+def test_real_file_diversity(tmp):
+    n = int(os.environ.get("PACK_DIVERSITY_BATCHES", "200"))
+    before = docs_per_batch(0, n)
+    if before is None:
+        print("SKIP document diversity: %s not found" % REAL_TOKENS)
+        return
+    after = docs_per_batch(64, n)
+    med = lambda c: sorted(c)[len(c) // 2]
+    frac2 = lambda c: sum(1 for x in c if x <= 2) / len(c)
+    print("documents per batch, S=1024 B=16, %d batches, seed 1: contiguous median %d "
+          "(min %d, <=2 docs in %.0f%% of batches); pool 64 median %d (min %d, <=2 docs in "
+          "%.0f%%)" % (n, med(before), min(before), 100 * frac2(before),
+                       med(after), min(after), 100 * frac2(after)))
+    check(len(before) == n and len(after) == n, "diversity: batches read")
+    check(med(after) >= 16, "pool 64: median documents per batch >= B (got %d)" % med(after))
+    check(med(after) >= 2 * med(before), "pool 64 at least doubles the median (%d -> %d)"
+          % (med(before), med(after)))
+    check(min(after) > 2, "pool 64: no batch of <= 2 documents (min %d)" % min(after))
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         for t in (test_no_loss_no_dup, test_boundaries, test_chunk_carry,
-                  test_shuffle_determinism, test_factory, test_default_path_unchanged):
+                  test_shuffle_determinism, test_factory, test_default_path_unchanged,
+                  test_row_pool, test_pool_vs_previous_commit, test_real_file_diversity):
             t(tmp)
     print("doc packing loader: %d passed, %d failed" % (_passed, _failed))
     return 1 if _failed else 0

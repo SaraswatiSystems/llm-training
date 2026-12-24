@@ -126,7 +126,8 @@ Do not run a second GPU job while training: VRAM pressure has caused divergence.
 | `--carry_grad_scale` | OFF | Keep the gradient scale through the whole FP16 backward pass: FP16 gradient error on Large at 4,096 tokens falls from 4.3% to 0.11%, at 0.6-1.0% step time. Recommended with `--accum_steps` above 1 |
 | `--accum_steps N` | 1 | Accumulate N micro-batches per optimizer step (fixed in 1.1.0) |
 | `--data_skip_tokens N` | 0 | Start the training stream N tokens into the training split; use with `--resume` to continue through unseen text |
-| `--pack_docs` | OFF | Experimental: one document boundary mask per row in streaming mode. Packed training is not validated; see KNOWN_ISSUES.md |
+| `--pack_docs` | OFF | Experimental: one document boundary mask per row in streaming mode. Not yet shown to beat the unpacked loader; see KNOWN_ISSUES.md |
+| `--pack_shuffle_batches N` | 64 | With `--pack_docs`: shuffle packed rows across a pool of N batches (1.1.2 fix); 0 or 1 = consecutive rows as in 1.1.1 |
 | `--bf16_mv` | OFF | BF16 Adam moments with stochastic rounding (matched FP32 over 300 steps on Small, Medium and Large; no long run) |
 
 The benchmark numbers below assume the defaults in this table.
@@ -177,7 +178,7 @@ long-quoted "2.0-2.3x faster than PyTorch" compared our FP16 path against PyTorc
 | `tokenizer/` | BPE tokenizer with a C fast path |
 | `data/` | Dataset loaders (in-memory, streaming, database) |
 | `precision/` | Number-format library (INT4 to FP128) with quantize and dequantize kernels |
-| `scripts/` | Dataset download and preparation, and text generation. `generate_gpu.py` reads the GPU trainer's `.npz` checkpoints; `generate_text.py` reads the NumPy trainer's JSON checkpoints |
+| `scripts/` | Dataset download and preparation, evaluation (`eval_full_val.py`, `eval_downstream.py`), and text generation. `generate_gpu.py` reads the GPU trainer's `.npz` checkpoints; `generate_text.py` reads the NumPy trainer's JSON checkpoints |
 | `tests/`, `benchmarks/` | Tests, and the benchmark behind the PyTorch comparison |
 | `docs/` | [wiki/](docs/wiki/index.md): guides, cheat sheet and practice labs. [architecture.md](docs/architecture.md): how it works. [optimisation.md](docs/optimisation.md): what makes it fast, with measurements. The rest of the folder is the docs site |
 
@@ -216,7 +217,8 @@ python tests/test_flash_attention.py
 python tests/test_flash_attention_small_grad.py    # backward pass with small gradients (1.0.1 fix)
 python tests/test_flash_attention_packed_docs.py   # document masks (1.0.1 fix)
 python tests/test_flash_attention_odd_seq.py       # context lengths that are not multiples of 64 (1.0.1 fix)
-python tests/test_doc_packing_loader.py            # CPU only
+python tests/test_doc_packing_loader.py            # CPU only; needs a git checkout with tags
+python tests/test_eval_downstream.py               # CPU only (1.1.2)
 python tests/test_data_skip_tokens.py              # CPU only; needs a git checkout with tags
 python tests/test_grad_prescale.py                 # optimizer gradient pre-scale (1.1.0)
 python tests/test_ce_ignore_index.py               # masked targets in the loss (1.1.0)

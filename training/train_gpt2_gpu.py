@@ -444,6 +444,16 @@ def main():
                              "(DocPackedStreamingDataLoader: EOS kept, several documents per "
                              "sequence, per-document attention via doc_ids). Validation stays "
                              "unpacked. Off by default; without it data loading is unchanged.")
+    parser.add_argument("--pack_shuffle_batches", type=int, default=64,
+                        help="--pack_docs only: packed rows are shuffled across a pool of this "
+                             "many batches, so that a batch does not hold consecutive rows of the "
+                             "same few documents (pool memory about 20 bytes x batches x "
+                             "batch_size x max_seq_len; 21 MB at 64 x 16 x 1024). 0 or 1 = the "
+                             "contiguous batches of 1.1.1 and earlier. The order is a function of "
+                             "--seed, this value and --batch_size. --resume does not continue the "
+                             "packed stream: it restarts at the start of the training split (same "
+                             "order as the first run when --seed is the same), and "
+                             "--data_skip_tokens stays refused with --pack_docs.")
     parser.add_argument("--carry_grad_scale", action="store_true",
                         help="Keep the power-of-two gradient scale through the whole FP16 backward and divide "
                              "it out in the optimizer. Removes FP16 gradient underflow in the blocks (Large "
@@ -472,6 +482,9 @@ def main():
         sys.exit(f"ERROR: d_model / n_heads must be exactly 64 (got {args.d_model} / {args.n_heads}). "
                  f"For example: --d_model 256 --n_heads 4, or --d_model 768 --n_heads 12.")
 
+    if args.pack_shuffle_batches < 0:
+        print(f"ERROR: --pack_shuffle_batches {args.pack_shuffle_batches} is negative.")
+        sys.exit(2)
     if args.pack_docs and not args.token_file:
         print("ERROR: --pack_docs needs --token_file.")
         sys.exit(2)
@@ -564,11 +577,14 @@ def main():
             train_loader, val_loader = create_doc_packed_streaming_dataloaders(
                 args.token_file, seq_len=args.max_seq_len,
                 batch_size=args.batch_size, chunk_size=500_000, seed=args.seed,
+                shuffle_batches=args.pack_shuffle_batches,
                 model_inputs=True
             )
             use_packing = True
             print("  Sequence packing: ENABLED by --pack_docs (document packing, EOS kept; "
                   "validation unpacked)")
+            print(f"  Packed row shuffle: pool of {args.pack_shuffle_batches} batches "
+                  f"(--pack_shuffle_batches; 0 or 1 = contiguous batches)")
         elif use_packing:
             if args.data_skip_tokens:
                 print("ERROR: --data_skip_tokens is not supported with sequence packing "
